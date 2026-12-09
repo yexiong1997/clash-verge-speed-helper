@@ -1013,10 +1013,13 @@ public final class MultiBatchProbeRunner: @unchecked Sendable {
         let proc = activeProcess
         lock.unlock()
         if let proc, proc.isRunning {
-            let pid = proc.processIdentifier
             proc.terminate()
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
-                if proc.isRunning && pid > 0 {
+                self.lock.lock()
+                let stillActive = (self.activeProcess === proc && proc.isRunning)
+                let pid = stillActive ? proc.processIdentifier : 0
+                self.lock.unlock()
+                if stillActive && pid > 0 {
                     _ = Darwin.kill(pid, SIGKILL)
                 }
             }
@@ -1106,6 +1109,18 @@ public final class MultiBatchProbeRunner: @unchecked Sendable {
             return false
         }
 
+        // Per-profile 60s watchdog matching Windows BatchProbeRunner.
+        let watchdogWork = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let timedOut = (self.activeProcess === process && process.isRunning)
+            self.lock.unlock()
+            if timedOut {
+                process.terminate()
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60.0, execute: watchdogWork)
+
         // Write YAML snapshot asynchronously to stdin so stdout never deadlocks.
         let yaml = job.yamlSnapshot
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1153,6 +1168,7 @@ public final class MultiBatchProbeRunner: @unchecked Sendable {
         }
         try? outFH.close()
         process.waitUntilExit()
+        watchdogWork.cancel()
         lock.lock()
         if activeProcess === process { activeProcess = nil }
         lock.unlock()

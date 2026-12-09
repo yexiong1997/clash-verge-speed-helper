@@ -724,7 +724,9 @@ func multiVisibleRows(_ rows: [MultiRow], query: String,
                 default: cmp = nil
                 }
             case "jitter":
-                switch (a.measurement?.jitterMilliseconds, b.measurement?.jitterMilliseconds) {
+                let ja = a.measurement?.jitterMilliseconds ?? (a.probeAlive == true ? a.probeJitterMs : nil)
+                let jb = b.measurement?.jitterMilliseconds ?? (b.probeAlive == true ? b.probeJitterMs : nil)
+                switch (ja, jb) {
                 case let (x?, y?) where x != y: cmp = sortAscending ? (x < y) : (x > y)
                 case (_?, nil): cmp = true
                 case (nil, _?): cmp = false
@@ -751,7 +753,9 @@ func multiVisibleRows(_ rows: [MultiRow], query: String,
                 let ord = a.nodeName.localizedStandardCompare(b.nodeName)
                 cmp = ord == .orderedSame ? nil : (sortAscending ? (ord == .orderedAscending) : (ord == .orderedDescending))
             case "type":
-                switch (a.measurement?.nodeType, b.measurement?.nodeType) {
+                let ta = a.measurement?.nodeType ?? a.probeNodeType
+                let tb = b.measurement?.nodeType ?? b.probeNodeType
+                switch (ta, tb) {
                 case let (x?, y?):
                     let ord = x.localizedCaseInsensitiveCompare(y)
                     cmp = ord == .orderedSame ? nil : (sortAscending ? (ord == .orderedAscending) : (ord == .orderedDescending))
@@ -4832,8 +4836,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         var counts: [TelemetryNodeRegion: Int] = [:]
         let total: Int
         if isHistory {
-            total = historySummaries.count
-            for s in historySummaries {
+            let scoped = historySelectedOnly ? historySummaries.filter { selected.contains($0.identity.profile) } : historySummaries
+            total = scoped.count
+            for s in scoped {
                 counts[telemetryClassifyNodeRegion(s.nodeName), default: 0] += 1
             }
         } else {
@@ -5643,15 +5648,16 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 self.status.stringValue = "⚡ 0流量秒扫：已完成 \(self.probeDoneCount)/\(self.probeTotalCount)（存活 \(self.probeAliveCount)）"
                 self.updateDockAndProgressState()
             },
-            onFinish: { [weak self] wasCancelled, _ in
+            onFinish: { [weak self] wasCancelled, hadFailure in
                 guard let self, !self.closed else { return }
+                let cancelledNow = wasCancelled || self.cancelled
                 self.probeRunner = nil
                 self.probingActive = false
                 self.busy = false
                 self.stopTestingMotionTimer()
                 for i in self.rows.indices where self.rows[i].state == "探活中" {
-                    self.rows[i].state = wasCancelled ? "已取消" : "不可用"
-                    if !wasCancelled && self.rows[i].probeAlive == nil {
+                    self.rows[i].state = cancelledNow ? "已取消" : "不可用"
+                    if !cancelledNow && self.rows[i].probeAlive == nil {
                         self.rows[i].probeAlive = false
                     }
                 }
@@ -5659,8 +5665,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 let highlighted = self.highlightedIdentity()
                 self.rows = multiRank(self.rows)
                 self.reloadVisibleRows(preserving: highlighted)
-                if wasCancelled {
+                if cancelledNow {
                     self.status.stringValue = "⚡ 秒测延迟已停止（已扫 \(self.probeDoneCount)/\(self.probeTotalCount)，存活 \(self.probeAliveCount)）。"
+                } else if hadFailure && self.probeDoneCount == 0 {
+                    self.status.stringValue = "⚡ 秒测延迟未完成：测速组件异常或不支持 -batch-v1。"
                 } else {
                     self.autopilotEventLog.append(TelemetryAutopilotEvent(
                         timestamp: Date().timeIntervalSince1970,
@@ -5781,7 +5789,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                                 self.funnelStage = 1; self.funnelUsedStage0 = false; self.funnelPromotedSelection = nil
                                 self.currentRunSource = .funnelStage1
                                 self.updateControls()
-                                self.startManual(self.funnelButton)
+                                self.startFunnelStage1WithOverride(stage0Targets)
                             } else {
                                 self.funnelStage = 0; self.funnelUsedStage0 = false; self.funnelPromotedSelection = nil
                                 self.rows = multiRank(self.rows)

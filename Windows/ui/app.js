@@ -558,6 +558,9 @@ function updateRowEntry(entry, row, maxSpeed, isRankOne = false, isCurrent = fal
   } else if (row.score == null && row.stage1_score != null && row.state && row.state.startsWith("初筛")) {
     scoreText = row.state;
     scoreTone = "stage1";
+  } else if (row.score == null && (row.state === "秒扫未晋级" || row.state === "已取消")) {
+    scoreText = row.state;
+    scoreTone = "muted";
   } else if (row.score == null && row.state && !["待测速", "未勾选", "完成"].includes(row.state)) {
     scoreText = row.state;
     scoreTone = "failed";

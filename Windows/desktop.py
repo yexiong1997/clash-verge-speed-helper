@@ -1252,7 +1252,12 @@ class Desktop:
                 row.measurement = None
                 row.stage1_score = None
                 row.samples = []
-                row.state = "等待" if row in chosen else "未勾选"
+                if (row.uid, row.name) in chosen_set:
+                    row.state = "等待"
+                elif row.state in ("秒扫未晋级", "秒扫不可用"):
+                    pass
+                else:
+                    row.state = "未勾选"
         self.running = True
         self.active_run_kind = run_kind
         self.run_targets = set(chosen_set)
@@ -1421,7 +1426,7 @@ class Desktop:
             probe_jobs = self._build_probe_jobs_locked(targets)
             if not probe_jobs:
                 return {"ok": False, "error": "没有可探测的节点"}
-            self.generation += 1
+            self._invalidate()
             generation = self.generation
             self.running = True
             self.probing = True
@@ -1468,23 +1473,28 @@ class Desktop:
                             row.state = "存活" if outcome.alive else "不可用"
                     self.status = f"⚡ 0流量秒扫：已完成 {self.run_done}/{self.run_total}（存活 {alive_count[0]}）"
 
+            had_fail = False
             try:
-                was_cancelled, _had_fail = runner.run(on_node)
+                was_cancelled, had_fail = runner.run(on_node)
             except Exception:
                 was_cancelled = runner.cancelled.is_set()
+                had_fail = True
             with self.lock:
-                if generation == self.generation:
+                cancelled_now = was_cancelled or runner.cancelled.is_set() or generation != self.generation or self.closed.is_set()
+                if self.probe_runner is runner:
                     for r in self.rows:
                         if r.state == "探活中":
-                            r.state = "已取消" if was_cancelled else "不可用"
-                            if not was_cancelled and r.probe_alive is None:
+                            r.state = "已取消" if cancelled_now else "不可用"
+                            if not cancelled_now and r.probe_alive is None:
                                 r.probe_alive = False
                     self.probe_runner = None
                     self.probing = False
                     self.running = False
                     self.score_revision += 1
-                    if was_cancelled:
+                    if cancelled_now:
                         self.status = f"⚡ 秒测延迟已停止（已扫 {self.run_done}/{self.run_total}，存活 {alive_count[0]}）"
+                    elif had_fail and self.run_done == 0:
+                        self.status = "⚡ 秒测延迟未完成：测速组件异常或不支持 -batch-v1"
                     else:
                         self.autopilot_log.append(TelemetryAutopilotEvent(
                             timestamp=time.time(),

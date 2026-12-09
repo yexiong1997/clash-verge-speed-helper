@@ -244,7 +244,7 @@ $sumHash = (Get-FileHash -LiteralPath (Join-Path $sourceDir 'go.sum')).Hash
 # Git's path safety checks remain enabled; additionally accept only the
 # expected project-owned patch targets, even in offline mode.
 $allowed = @('a/speedtester/speedtester.go', 'b/speedtester/speedtester.go', '/dev/null',
-    'b/cmd/verified-worker/main.go', 'b/cmd/verified-worker/output_unix.go',
+    'b/cmd/verified-worker/main.go', 'b/cmd/verified-worker/batch.go', 'b/cmd/verified-worker/output_unix.go',
     'b/cmd/verified-worker/output_windows.go', 'b/cmd/verified-worker/output_windows_test.go',
     'b/cmd/verified-worker/safeinit/safeinit.go', 'b/cmd/verified-worker/endpoint_test.go')
 foreach ($line in [IO.File]::ReadLines($savedPatch)) {
