@@ -444,6 +444,49 @@ extension MultiAppDelegate {
         check("returning to live mode restores single-row selection policy",
               viewMode == .live && !resultTable.allowsMultipleSelection)
 
+        // Verify region quick-filter strip auto-hides chips for <2 regions, shows chips for multi-region lists,
+        // and supports instant probe, metadata auto-exclude, and autopilot activity log
+        check("region chips auto-hide when fewer than 2 non-other regions exist",
+              regionStripView?.isHidden == false && !probeButton.isHidden && regionChipsStack.arrangedSubviews.isEmpty)
+        registry = [option]; selected = [option.id]; selectionPreview = batch
+        rows = multiPreviewRows(batch); nodeSelection = Set(rows.map(\.identity))
+        reloadVisibleRows(); updateControls()
+        check("region strip and probe button show all multi-region chips in live mode",
+              regionStripView?.isHidden == false && !probeButton.isHidden && regionChipsStack.arrangedSubviews.count >= 5)
+        let hkChip = regionChipsStack.arrangedSubviews.compactMap { $0 as? NSButton }.first { $0.identifier?.rawValue == "HK" }
+        check("HK region chip exists and filters live table to Hong Kong nodes", {
+            guard let chip = hkChip else { return false }
+            chip.performClick(nil)
+            let onlyHK = visibleRows.count == 2 && visibleRows.allSatisfy { rows[$0].region == .hk }
+            chip.performClick(nil) // toggle back to all
+            let restored = visibleRows.count == names.count && activeRegionFilter == nil
+            return onlyHK && restored
+        }())
+        let metaRows = [
+            MultiRow(identity: MultiIdentity(profile: option.id, node: "剩余流量：120GB"), profileName: "sub", nodeName: "剩余流量：120GB", index: 0, measurement: nil, state: "待测速"),
+            MultiRow(identity: MultiIdentity(profile: option.id, node: "电报群：t.me/test"), profileName: "sub", nodeName: "电报群：t.me/test", index: 1, measurement: nil, state: "待测速"),
+            MultiRow(identity: MultiIdentity(profile: option.id, node: "HK 香港 01"), profileName: "sub", nodeName: "HK 香港 01", index: 2, measurement: nil, state: "待测速"),
+        ]
+        let defaultSel = multiDefaultNodeSelection(metaRows)
+        check("multiDefaultNodeSelection auto-skips metadata pseudo-nodes when real nodes exist",
+              defaultSel.count == 1 && defaultSel.contains(metaRows[2].identity))
+        let onlyMetaSel = multiDefaultNodeSelection(Array(metaRows.prefix(2)))
+        check("multiDefaultNodeSelection falls back to all when every node is metadata",
+              onlyMetaSel.count == 2)
+        var probedRows = [
+            MultiRow(identity: MultiIdentity(profile: option.id, node: "SG-Dead"), profileName: "sub", nodeName: "SG-Dead", index: 0, measurement: nil, state: "不可用", probeLatencyMs: 0, probeJitterMs: 0, probeHeadAttempts: 3, probeHeadSuccesses: 0, probeAlive: false, probeNodeType: "VMess"),
+            MultiRow(identity: MultiIdentity(profile: option.id, node: "US-Slow"), profileName: "sub", nodeName: "US-Slow", index: 1, measurement: nil, state: "存活", probeLatencyMs: 185.0, probeJitterMs: 12.0, probeHeadAttempts: 3, probeHeadSuccesses: 3, probeAlive: true, probeNodeType: "VLESS"),
+            MultiRow(identity: MultiIdentity(profile: option.id, node: "HK-Fast"), profileName: "sub", nodeName: "HK-Fast", index: 2, measurement: nil, state: "存活", probeLatencyMs: 32.5, probeJitterMs: 2.1, probeHeadAttempts: 3, probeHeadSuccesses: 3, probeAlive: true, probeNodeType: "Trojan"),
+        ]
+        probedRows = multiRank(probedRows)
+        check("multiRank sorts alive probed nodes by lowest latency ahead of dead nodes",
+              probedRows.map(\.nodeName) == ["HK-Fast", "US-Slow", "SG-Dead"])
+        autopilotEventLog.append(TelemetryAutopilotEvent(timestamp: Date().timeIntervalSince1970, kind: "switch", summary: "巡检托管已自动切优：HK-Fast"))
+        togglePatrolInfoPopover(nil)
+        check("patrol popover opens cleanly with autopilot activity log populated",
+              patrolInfoPopover != nil && autopilotEventLog.events.count == 1)
+        patrolInfoPopover?.close(); patrolInfoPopover = nil
+
         let termWhileIdle = applicationShouldTerminate(NSApp)
         check("applicationShouldTerminate exits cleanly when idle", termWhileIdle == .terminateNow && closed)
         window.close()

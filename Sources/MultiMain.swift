@@ -415,6 +415,8 @@ func multiJobs(_ batch: MultiPreparedBatch) -> [MultiBatchJob] {
 }
 
 let multiFunnelMaxPromoted = 6
+let multiFunnelStage0Threshold = 18
+let multiFunnelStage0MaxPromoted = 18
 
 struct MultiRow {
     let identity: MultiIdentity
@@ -424,11 +426,26 @@ struct MultiRow {
     var measurement: VerifiedMeasurement?
     var state: String
     var stage1Score: Double? = nil
+    var probeLatencyMs: Double? = nil
+    var probeJitterMs: Double? = nil
+    var probeHeadAttempts: Int? = nil
+    var probeHeadSuccesses: Int? = nil
+    var probeAlive: Bool? = nil
+    var probeNodeType: String? = nil
+    var region: TelemetryNodeRegion {
+        telemetryClassifyNodeRegion(nodeName)
+    }
     var eligibleScore: Double? {
         guard multiAutomaticNodeIsCandidate(nodeName),
               let score = measurement?.score, score.isFinite else { return nil }
         return score
     }
+}
+
+func multiDefaultNodeSelection(_ rows: [MultiRow]) -> Set<MultiIdentity> {
+    let candidates = rows.filter { multiAutomaticNodeIsCandidate($0.nodeName) }
+    let chosen = candidates.isEmpty ? rows : candidates
+    return Set(chosen.map(\.identity))
 }
 
 // Pasted TSV can be interpreted as spreadsheet formulas. Prefix dangerous
@@ -452,7 +469,19 @@ func multiRank(_ rows: [MultiRow]) -> [MultiRow] {
             case let (x?, y?): return x == y ? a.index < b.index : x > y
             case (_?, nil): return true
             case (nil, _?): return false
-            case (nil, nil): return a.index < b.index
+            case (nil, nil):
+                let pa: Double? = (a.probeAlive == true && multiAutomaticNodeIsCandidate(a.nodeName)) ? a.probeLatencyMs : nil
+                let pb: Double? = (b.probeAlive == true && multiAutomaticNodeIsCandidate(b.nodeName)) ? b.probeLatencyMs : nil
+                switch (pa, pb) {
+                case let (x?, y?): return x == y ? a.index < b.index : x < y
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil):
+                    let deadA = (a.probeAlive == false)
+                    let deadB = (b.probeAlive == false)
+                    if deadA != deadB { return !deadA }
+                    return a.index < b.index
+                }
             }
         }
     }
@@ -481,7 +510,13 @@ func multiRunRows(_ rows: [MultiRow], jobs: [MultiBatchJob]) -> [MultiRow]? {
         var row = original
         row.measurement = nil
         row.stage1Score = nil
-        row.state = selected.contains(row.identity) ? "等待" : "未勾选"
+        if selected.contains(row.identity) {
+            row.state = "等待"
+        } else if original.state == "秒扫未晋级" || original.state == "秒扫不可用" {
+            row.state = original.state
+        } else {
+            row.state = "未勾选"
+        }
         return row
     }
 }
@@ -549,12 +584,16 @@ func multiVisibleHistoryIndices(
     selectedProfiles: Set<Data>,
     selectedOnly: Bool,
     sortColumn: String? = nil,
-    sortAscending: Bool = false
+    sortAscending: Bool = false,
+    regionFilter: TelemetryNodeRegion? = nil
 ) -> [Int] {
     let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
     var indices = summaries.indices.filter { idx in
         let item = summaries[idx]
         if selectedOnly && !selectedProfiles.contains(item.identity.profile) {
+            return false
+        }
+        if let rf = regionFilter, telemetryClassifyNodeRegion(item.nodeName) != rf {
             return false
         }
         guard term.isEmpty ||
@@ -628,24 +667,30 @@ func multiVisibleRows(_ rows: [MultiRow], query: String,
                       statusFilter: MultiRowStatusFilter = .all,
                       activeIdentities: Set<MultiIdentity> = [],
                       sortColumn: String? = nil,
-                      sortAscending: Bool = false) -> [Int] {
+                      sortAscending: Bool = false,
+                      regionFilter: TelemetryNodeRegion? = nil) -> [Int] {
     let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
     var indices = rows.indices.filter { idx in
         let item = rows[idx]
+        if let rf = regionFilter, item.region != rf { return false }
         let matchesQuery = term.isEmpty ||
             item.nodeName.localizedCaseInsensitiveContains(term) ||
             item.profileName.localizedCaseInsensitiveContains(term) ||
-            (item.measurement?.nodeType.localizedCaseInsensitiveContains(term) ?? false)
+            (item.measurement?.nodeType.localizedCaseInsensitiveContains(term) ?? false) ||
+            (item.probeNodeType?.localizedCaseInsensitiveContains(term) ?? false)
         guard matchesQuery else { return false }
         switch statusFilter {
         case .all:
             return true
         case .validOnly:
-            return item.eligibleScore != nil
+            return item.eligibleScore != nil || (item.measurement == nil && item.probeAlive == true)
         case .testingOnly:
-            return activeIdentities.contains(item.identity) || item.state == "等待"
+            return activeIdentities.contains(item.identity) || item.state == "等待" || item.state == "探活中"
         case .failedOnly:
-            return item.state == "无效" || item.state == "初筛无效" || item.state == "已取消" || (item.measurement != nil && item.eligibleScore == nil)
+            return item.state == "无效" || item.state == "初筛无效" || item.state == "已取消" ||
+                item.state == "不可用" || item.state == "秒扫不可用" ||
+                (item.measurement != nil && item.eligibleScore == nil) ||
+                (item.measurement == nil && item.probeAlive == false)
         }
     }
     if let col = sortColumn {
@@ -661,7 +706,9 @@ func multiVisibleRows(_ rows: [MultiRow], query: String,
                 default: cmp = nil
                 }
             case "latency":
-                switch (a.measurement?.latencyMilliseconds, b.measurement?.latencyMilliseconds) {
+                let la = a.measurement?.latencyMilliseconds ?? (a.probeAlive == true ? a.probeLatencyMs : nil)
+                let lb = b.measurement?.latencyMilliseconds ?? (b.probeAlive == true ? b.probeLatencyMs : nil)
+                switch (la, lb) {
                 case let (x?, y?) where x != y: cmp = sortAscending ? (x < y) : (x > y)
                 case (_?, nil): cmp = true
                 case (nil, _?): cmp = false
@@ -2373,6 +2420,22 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let clearHistoryButton = MultiClearGlassButton(title: "清空记录", style: .clearDanger, height: 24, hPadding: 9, fontSize: 11)
     private var tableToolbarView: NSView?
     private var historyToolbarView: NSView?
+    private let probeButton = MultiClearGlassButton(title: "秒测延迟", symbol: "bolt.horizontal.fill", style: .clearSecondary, height: 22, hPadding: 9, fontSize: 11)
+    private let funnelStepperLabel = NSTextField(labelWithString: "")
+    private var regionStripView: NSView?
+    private var regionStripHeightConstraint: NSLayoutConstraint?
+    private var regionStripTopConstraint: NSLayoutConstraint?
+    private let regionChipsStack = NSStackView()
+    private var activeRegionFilter: TelemetryNodeRegion? = nil
+    private var historyRegionFilter: TelemetryNodeRegion? = nil
+    private var renderedRegionChipKey: String = ""
+    private var probeRunner: MultiBatchProbeRunner?
+    private var probingActive: Bool = false
+    private var probeTotalCount: Int = 0
+    private var probeDoneCount: Int = 0
+    private var probeAliveCount: Int = 0
+    private var funnelUsedStage0: Bool = false
+    private var autopilotEventLog = TelemetryAutopilotEventLog(capacity: 20)
     private var champTagLabel: NSTextField?
     private let startButton = MultiClearGlassButton(title: "开始测速", symbol: "play.fill", style: .clearPrimary, height: 32, hPadding: 16, fontSize: 12.5)
     private let stopButton = MultiClearGlassButton(title: "停止", symbol: "stop.fill", style: .clearDanger, height: 32, hPadding: 12, fontSize: 12)
@@ -2885,7 +2948,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         runtimeInjector.stop()
 #endif
         schedule.disarm(); armedBatch = nil; patrolSchedule.disarm(); patrolArmedBatch = nil; switchAuthorization?.revoke()
-        cancelLaunchChecks(); runner?.cancel()
+        cancelLaunchChecks(); runner?.cancel(); probeRunner?.cancel(); probeRunner = nil; probingActive = false
         if let item = statusItem {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
@@ -3058,7 +3121,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         clearProfilesButton.target = self; clearProfilesButton.action = #selector(clearAllProfiles(_:))
         refreshButton.target = self; refreshButton.action = #selector(refresh(_:))
         funnelButton.target = self; funnelButton.action = #selector(startFunnelTest(_:))
-        funnelButton.toolTip = "先以 6 并发、快速模式（2流）对已勾选节点各测 1 MiB 初筛，再自动取综合分前 6 名以 1 并发独占带宽、精确模式（4流）20 MiB 加压复测"
+        funnelButton.toolTip = "三段智能漏斗：节点 >18 时先 0 流量并发秒扫排清死节点（取前 18）→ 6 并发 1 MiB 快速海选 → 前 6 名 1 并发 20 MiB 独占带宽决选"
+        probeButton.target = self; probeButton.action = #selector(startInstantProbe(_:))
+        probeButton.toolTip = "0 流量高并发探活所有勾选节点（不下载测试文件），约 2 秒排清死节点并测出延迟与抖动"
         loadTestButton.target = self; loadTestButton.action = #selector(startLoadTest(_:))
         loadTestButton.toolTip = "设为 2 并发、精确模式（4流）、每节点 20 MiB，立即对所有已勾选节点开始加压测速"
         switchResultButton.target = self; switchResultButton.action = #selector(switchSelectedResult(_:))
@@ -3700,11 +3765,32 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         emptyStateStack.setCustomSpacing(12, after: emptyStateHintLabel)
         emptyStateStack.translatesAutoresizingMaskIntoConstraints = false
 
+        regionChipsStack.orientation = .horizontal
+        regionChipsStack.alignment = .centerY
+        regionChipsStack.spacing = 4
+        regionChipsStack.setClippingResistancePriority(.defaultLow, for: .horizontal)
+
+        funnelStepperLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        funnelStepperLabel.textColor = MultiPalette.accent
+        funnelStepperLabel.isHidden = true
+        funnelStepperLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        let regionStrip = row([regionChipsStack, spacer(), funnelStepperLabel, probeButton], spacing: 6)
+        regionStrip.translatesAutoresizingMaskIntoConstraints = false
+        regionStrip.setClippingResistancePriority(.defaultLow, for: .horizontal)
+        regionStrip.isHidden = true
+        self.regionStripView = regionStrip
+
         tableCard.addSubview(tableToolbar)
         tableCard.addSubview(historyToolbar)
+        tableCard.addSubview(regionStrip)
         tableCard.addSubview(tableHairline)
         tableCard.addSubview(resultsScroll)
         tableCard.addSubview(emptyStateStack)
+        let regionHeight = regionStrip.heightAnchor.constraint(equalToConstant: 0)
+        let regionTop = regionStrip.topAnchor.constraint(equalTo: tableToolbar.bottomAnchor, constant: 0)
+        self.regionStripHeightConstraint = regionHeight
+        self.regionStripTopConstraint = regionTop
         NSLayoutConstraint.activate([
             tableToolbar.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor, constant: 16),
             tableToolbar.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor, constant: -16),
@@ -3716,9 +3802,14 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             historyToolbar.topAnchor.constraint(equalTo: tableCard.topAnchor, constant: 10),
             historyToolbar.heightAnchor.constraint(equalToConstant: 32),
 
+            regionStrip.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor, constant: 16),
+            regionStrip.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor, constant: -16),
+            regionTop,
+            regionHeight,
+
             tableHairline.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor, constant: 2),
             tableHairline.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor, constant: -2),
-            tableHairline.topAnchor.constraint(equalTo: tableToolbar.bottomAnchor, constant: 8),
+            tableHairline.topAnchor.constraint(equalTo: regionStrip.bottomAnchor, constant: 6),
 
             resultsScroll.leadingAnchor.constraint(equalTo: tableCard.leadingAnchor, constant: 6),
             resultsScroll.trailingAnchor.constraint(equalTo: tableCard.trailingAnchor, constant: -6),
@@ -4007,6 +4098,25 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             f.maximumNumberOfLines = 3
             f.preferredMaxLayoutWidth = 292
             items.append(f)
+        }
+        let logTitle = label("最近托管动态", size: 11.5, weight: .semibold, color: MultiPalette.accent)
+        items.append(logTitle)
+        let recent = Array(autopilotEventLog.events.prefix(5))
+        if recent.isEmpty {
+            let emptyLog = label("暂无自动切换、秒切或秒扫记录", size: 11, weight: .regular, color: MultiPalette.muted)
+            items.append(emptyLog)
+        } else {
+            let fmt = DateFormatter()
+            fmt.dateFormat = "HH:mm:ss"
+            for ev in recent {
+                let ts = fmt.string(from: Date(timeIntervalSince1970: ev.timestamp))
+                let line = NSTextField(wrappingLabelWithString: "[\(ts)] \(ev.summary)")
+                line.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                line.textColor = ev.kind == "offline_guard" ? MultiPalette.warning : (ev.kind == "failover" ? MultiPalette.danger : MultiPalette.muted)
+                line.maximumNumberOfLines = 2
+                line.preferredMaxLayoutWidth = 292
+                items.append(line)
+            }
         }
         let stack = NSStackView(views: items)
         stack.orientation = .vertical
@@ -4309,11 +4419,13 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if viewMode == .history {
                 historySearch.stringValue = ""
                 historySelectedOnly = false
+                historyRegionFilter = nil
                 reloadVisibleHistoryRows()
                 updateControls()
             } else {
                 nodeSearch.stringValue = ""
                 statusFilter = .all
+                activeRegionFilter = nil
                 reloadVisibleRows()
                 updateControls()
             }
@@ -4448,7 +4560,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             updateHistoryChampionCard()
             return
         }
-        champTagLabel?.stringValue = "最优路由"
+        let autopilotSuffix = (patrolSchedule.isArmed && patrolAutoSwitch.state == .on) ? " · 自动托管中" : ""
+        champTagLabel?.stringValue = "最优路由" + autopilotSuffix
         // The table stays still during a run, so find the best measured row
         // independently of its current screen position.
         let bestScored = multiRank(rows).first { $0.eligibleScore != nil }
@@ -4557,6 +4670,21 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 .init(title: "抖动", value: "测算中", valueColor: MultiPalette.muted),
                 .init(title: "丢包", value: "测算中", valueColor: MultiPalette.muted)
             ]
+        } else if item.probeAlive == true, let pLat = item.probeLatencyMs {
+            champSparkline.isHidden = true
+            targetChampScore = 0; targetChampSpeed = 0
+            champScoreLabel.stringValue = "存活"
+            let pType = item.probeNodeType.map { "  ·  \($0.uppercased())" } ?? ""
+            champSubLabel.stringValue = "订阅源：\(item.profileName)\(pType)\(activeTag)"
+            champSpeedLabel.stringValue = "—"
+            let pJit = item.probeJitterMs ?? 0
+            champMetaLabel.stringValue = String(format: "0流量探活 %.1f ms  ·  抖动 %.1f ms  ·  待测吞吐", pLat, pJit)
+            let latColor: NSColor = pLat <= 80 ? MultiPalette.success : (pLat >= 260 ? MultiPalette.warning : MultiPalette.text)
+            champTelemetryStrip.items = [
+                .init(title: "延迟", value: String(format: "%.1f ms", pLat), valueColor: latColor),
+                .init(title: "抖动", value: String(format: "%.1f ms", pJit), valueColor: MultiPalette.text),
+                .init(title: "状态", value: "0流量存活", valueColor: MultiPalette.success)
+            ]
         } else {
             champSparkline.isHidden = true
             targetChampScore = 0; targetChampSpeed = 0
@@ -4575,6 +4703,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 styleChampReadyPill("● 正在热切换订阅", style: .clearPrimary, ink: MultiPalette.accent)
             } else if applying {
                 styleChampReadyPill("● 正在切换节点", style: .clearPrimary, ink: MultiPalette.accent)
+            } else if probingActive {
+                let text = funnelStage == -1 ? "● ① 0流量秒扫中" : "● 秒测延迟中"
+                styleChampReadyPill(text, style: .clearPrimary, ink: MultiPalette.accent)
             } else if currentBatch != nil {
                 let text = funnelStage == 1 ? "● 初筛竞速中" : (funnelStage == 2 ? "● 晋级复测中" : "● 正在基准测速")
                 styleChampReadyPill(text, style: .clearPrimary, ink: MultiPalette.accent)
@@ -4592,55 +4723,70 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
     }
     private func updateDockAndProgressState() {
-        let totalJobs = max(1, runIdentities.count)
-        let doneJobs = rows.filter {
-            runIdentities.contains($0.identity) && !["等待", "待测速", "未勾选"].contains($0.state)
-        }.count
-        let measuring = busy && currentBatch != nil && !runIdentities.isEmpty
-        var inFlightWeight = 0.0
-        if measuring {
-            for row in rows where runIdentities.contains(row.identity) && row.state == "等待" {
-                if let live = liveProgressByIdentity[row.identity] {
-                    if live.phase == .head {
-                        inFlightWeight += 0.05
-                    } else {
-                        let ratio = live.expectedBytes > 0 ? min(1.0, max(0.0, Double(live.receivedBytes) / Double(live.expectedBytes))) : 0
-                        inFlightWeight += 0.08 + 0.90 * ratio
+        if probingActive && probeTotalCount > 0 {
+            let frac = CGFloat(min(1.0, Double(probeDoneCount) / Double(probeTotalCount)))
+            let pct = Int(round(frac * 100))
+            progressView.isHidden = false
+            progressView.setFraction(frac)
+            progressView.setMeasuring(true, motionPhase: MultiPalette.reducesMotion ? 0 : testingMotionPhase)
+            progressView.toolTip = "0 流量秒扫 \(probeDoneCount) / \(probeTotalCount) · 存活 \(probeAliveCount)"
+            progressTextLabel.stringValue = "秒扫 \(probeDoneCount)/\(probeTotalCount) · 活 \(probeAliveCount)"
+            progressTextLabel.isHidden = false
+            startButton.title = funnelStage == -1 ? "秒扫 · \(pct)%" : "测速 · \(pct)%"
+            bottomDockSurface.dockVisualState = .racing(progress: frac)
+            updateFunnelStepperBadge()
+        } else {
+            let totalJobs = max(1, runIdentities.count)
+            let doneJobs = rows.filter {
+                runIdentities.contains($0.identity) && !["等待", "待测速", "未勾选"].contains($0.state)
+            }.count
+            let measuring = busy && currentBatch != nil && !runIdentities.isEmpty
+            var inFlightWeight = 0.0
+            if measuring {
+                for row in rows where runIdentities.contains(row.identity) && row.state == "等待" {
+                    if let live = liveProgressByIdentity[row.identity] {
+                        if live.phase == .head {
+                            inFlightWeight += 0.05
+                        } else {
+                            let ratio = live.expectedBytes > 0 ? min(1.0, max(0.0, Double(live.receivedBytes) / Double(live.expectedBytes))) : 0
+                            inFlightWeight += 0.08 + 0.90 * ratio
+                        }
                     }
                 }
             }
-        }
-        let hasProgress = measuring || doneJobs > 0
-        let rawFrac = measuring
-            ? min(doneJobs == totalJobs ? 1.0 : 0.995, (Double(doneJobs) + inFlightWeight) / Double(totalJobs))
-            : (hasProgress ? Double(doneJobs) / Double(totalJobs) : 0)
-        let frac = CGFloat(rawFrac)
-        progressView.isHidden = !hasProgress
-        progressView.setFraction(frac)
-        progressView.setMeasuring(measuring, motionPhase: MultiPalette.reducesMotion ? 0 : testingMotionPhase)
-        if measuring {
-            let pct = Int(round(frac * 100))
-            progressView.toolTip = "已完成 \(doneJobs) / \(runIdentities.count) 个节点 · 实时进度 \(pct)%"
-            progressTextLabel.stringValue = "\(doneJobs)/\(runIdentities.count) · \(pct)%"
-            progressTextLabel.isHidden = false
-            let stageTag = funnelStage == 1 ? "初筛" : (funnelStage == 2 ? "决选" : "测速")
-            startButton.title = "\(stageTag) · \(pct)%"
-            bottomDockSurface.dockVisualState = .racing(progress: frac)
-        } else {
-            progressTextLabel.isHidden = true
-            progressView.toolTip = "已处理 \(doneJobs) / \(runIdentities.count) 个节点"
-            startButton.title = "开始测速"
-            if pendingWinner != nil || pendingManual != nil {
-                bottomDockSurface.dockVisualState = .crossProfilePending(ready: crossProfileReadyDetected)
-            } else if let until = dockConfirmedUntil, Date() < until {
-                bottomDockSurface.dockVisualState = .switchedConfirmed
+            let hasProgress = measuring || doneJobs > 0
+            let rawFrac = measuring
+                ? min(doneJobs == totalJobs ? 1.0 : 0.995, (Double(doneJobs) + inFlightWeight) / Double(totalJobs))
+                : (hasProgress ? Double(doneJobs) / Double(totalJobs) : 0)
+            let frac = CGFloat(rawFrac)
+            progressView.isHidden = !hasProgress
+            progressView.setFraction(frac)
+            progressView.setMeasuring(measuring, motionPhase: MultiPalette.reducesMotion ? 0 : testingMotionPhase)
+            if measuring {
+                let pct = Int(round(frac * 100))
+                progressView.toolTip = "已完成 \(doneJobs) / \(runIdentities.count) 个节点 · 实时进度 \(pct)%"
+                progressTextLabel.stringValue = "\(doneJobs)/\(runIdentities.count) · \(pct)%"
+                progressTextLabel.isHidden = false
+                let stageTag = funnelStage == 1 ? "初筛" : (funnelStage == 2 ? "决选" : "测速")
+                startButton.title = "\(stageTag) · \(pct)%"
+                bottomDockSurface.dockVisualState = .racing(progress: frac)
             } else {
-                bottomDockSurface.dockVisualState = .idle
+                progressTextLabel.isHidden = true
+                progressView.toolTip = "已处理 \(doneJobs) / \(runIdentities.count) 个节点"
+                startButton.title = "开始测速"
+                if pendingWinner != nil || pendingManual != nil {
+                    bottomDockSurface.dockVisualState = .crossProfilePending(ready: crossProfileReadyDetected)
+                } else if let until = dockConfirmedUntil, Date() < until {
+                    bottomDockSurface.dockVisualState = .switchedConfirmed
+                } else {
+                    bottomDockSurface.dockVisualState = .idle
+                }
             }
+            updateFunnelStepperBadge()
         }
-        let validCount = rows.filter { $0.eligibleScore != nil }.count
-        let testingCount = rows.filter { $0.state == "等待" || (busy && runIdentities.contains($0.identity) && $0.measurement == nil && $0.state == "等待") }.count
-        let failedCount = rows.filter { $0.state == "无效" || $0.state == "失败" || $0.state == "未完成" || $0.state == "已取消" }.count
+        let validCount = rows.filter { $0.eligibleScore != nil || ($0.measurement == nil && $0.probeAlive == true) }.count
+        let testingCount = rows.filter { $0.state == "等待" || $0.state == "探活中" || (busy && runIdentities.contains($0.identity) && $0.measurement == nil && $0.state == "等待") }.count
+        let failedCount = rows.filter { $0.state == "无效" || $0.state == "失败" || $0.state == "未完成" || $0.state == "已取消" || $0.state == "不可用" || $0.state == "秒扫不可用" }.count
         filterAllButton.title = "全部"
         filterValidButton.title = validCount > 0 ? "仅有效 \(validCount)" : "仅有效"
         filterTestingButton.title = testingCount > 0 ? "测速中 \(testingCount)" : "测速中"
@@ -4660,6 +4806,93 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             undoSwitchButton.isHidden = true
             undoSwitchButton.isEnabled = false
         }
+    }
+
+    private func updateFunnelStepperBadge() {
+        if probingActive && funnelStage == -1 {
+            funnelStepperLabel.stringValue = "① 0流量秒扫 ● → ② 1MiB海选 → ③ 独占决选"
+            funnelStepperLabel.isHidden = false
+        } else if probingActive {
+            funnelStepperLabel.stringValue = "⚡ 0流量并发秒扫 \(probeDoneCount)/\(probeTotalCount)（存活 \(probeAliveCount)）"
+            funnelStepperLabel.isHidden = false
+        } else if busy && funnelStage == 1 {
+            funnelStepperLabel.stringValue = funnelUsedStage0 ? "① 秒扫✓ → ② 1MiB海选 ● → ③ 独占决选" : "① 1MiB海选 ● → ② 20MiB独占决选"
+            funnelStepperLabel.isHidden = false
+        } else if busy && funnelStage == 2 {
+            funnelStepperLabel.stringValue = funnelUsedStage0 ? "① 秒扫✓ → ② 海选✓ → ③ 20MiB独占决选 ●" : "① 海选✓ → ② 20MiB独占决选 ●"
+            funnelStepperLabel.isHidden = false
+        } else {
+            funnelStepperLabel.stringValue = ""
+            funnelStepperLabel.isHidden = true
+        }
+    }
+
+    private func rebuildRegionChips() {
+        let isHistory = (viewMode == .history)
+        var counts: [TelemetryNodeRegion: Int] = [:]
+        let total: Int
+        if isHistory {
+            total = historySummaries.count
+            for s in historySummaries {
+                counts[telemetryClassifyNodeRegion(s.nodeName), default: 0] += 1
+            }
+        } else {
+            total = rows.count
+            for r in rows {
+                counts[r.region, default: 0] += 1
+            }
+        }
+        let nonOtherRegions = TelemetryNodeRegion.allCases.filter { $0 != .other && (counts[$0] ?? 0) > 0 }
+        let showChips = nonOtherRegions.count >= 2
+        let showStrip = isHistory ? showChips : (!rows.isEmpty || probingActive)
+        regionStripView?.isHidden = !showStrip
+        regionStripHeightConstraint?.constant = showStrip ? 26 : 0
+        regionStripTopConstraint?.constant = showStrip ? 4 : 0
+        let currentFilter = isHistory ? historyRegionFilter : activeRegionFilter
+        if let cf = currentFilter, !showChips || (counts[cf] ?? 0) == 0 {
+            if isHistory { historyRegionFilter = nil } else { activeRegionFilter = nil }
+        }
+        let effectiveFilter = isHistory ? historyRegionFilter : activeRegionFilter
+        let keyParts: [String] = [
+            isHistory ? "H" : "L",
+            showChips ? "1" : "0",
+            effectiveFilter?.rawValue ?? "all",
+            "\(total)"
+        ] + nonOtherRegions.map { "\($0.rawValue):\(counts[$0] ?? 0)" }
+        let newKey = keyParts.joined(separator: "|")
+        guard newKey != renderedRegionChipKey else { return }
+        renderedRegionChipKey = newKey
+        for v in regionChipsStack.arrangedSubviews {
+            regionChipsStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        guard showChips else { return }
+        let allBtn = MultiClearGlassButton(title: "全部 \(total)", style: effectiveFilter == nil ? .clearPrimary : .clearSubtle, height: 21, hPadding: 7.5, fontSize: 10.5)
+        allBtn.identifier = NSUserInterfaceItemIdentifier("all")
+        allBtn.target = self; allBtn.action = #selector(selectRegionChip(_:))
+        regionChipsStack.addArrangedSubview(allBtn)
+        for region in nonOtherRegions {
+            let c = counts[region] ?? 0
+            let title = "\(region.chipTitle) \(c)"
+            let btn = MultiClearGlassButton(title: title, style: effectiveFilter == region ? .clearPrimary : .clearSubtle, height: 21, hPadding: 7.5, fontSize: 10.5)
+            btn.identifier = NSUserInterfaceItemIdentifier(region.rawValue)
+            btn.target = self; btn.action = #selector(selectRegionChip(_:))
+            btn.toolTip = "仅显示 \(region.label) 地区节点（再次点击恢复全部）"
+            regionChipsStack.addArrangedSubview(btn)
+        }
+    }
+
+    @objc private func selectRegionChip(_ sender: NSButton) {
+        let raw = sender.identifier?.rawValue ?? "all"
+        let chosen: TelemetryNodeRegion? = (raw == "all") ? nil : TelemetryNodeRegion(rawValue: raw)
+        if viewMode == .history {
+            historyRegionFilter = (historyRegionFilter == chosen) ? nil : chosen
+            reloadVisibleHistoryRows()
+        } else {
+            activeRegionFilter = (activeRegionFilter == chosen) ? nil : chosen
+            reloadVisibleRows()
+        }
+        updateControls()
     }
     private func tickUIMotion() {
         guard !closed else { return }
@@ -4788,6 +5021,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let hasHistoryBatch = isHistory && (!historySelection.isEmpty || resultTable.selectedRowIndexes.count > 1) && !historyTargets.isEmpty
         funnelButton.isEnabled = readyForAction && (hasNodes || hasHistoryBatch)
         loadTestButton.isEnabled = readyForAction && (hasNodes || hasHistoryBatch)
+        probeButton.isEnabled = readyForAction && !isHistory && hasPreviewRows
+        probeButton.isHidden = isHistory
         if isHistory {
             let canActOnHistoryRow = readyForAction && !switchOutcomeUnknown &&
                 historyVisibleIndices.indices.contains(resultTable.selectedRow) &&
@@ -4847,6 +5082,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         scheduleStatus.textColor = schedule.isArmed ? MultiPalette.accent : MultiPalette.muted
         updatePatrolStatusText()
         updateDockAndProgressState()
+        rebuildRegionChips()
         rebuildSubscriptionPills()
         updateChampionCard()
         updateTrayMenu()
@@ -4911,8 +5147,13 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 self.clearSortColumn()
                 if self.patrolSchedule.isArmed { self.disarmPatrol("订阅列表已重新加载，智能巡检已停止。") }
                 self.selectionPreview = batch; self.rows = multiPreviewRows(batch)
-                self.nodeSelection = Set(self.rows.map(\.identity)); self.reloadVisibleRows()
-                self.status.stringValue = "已载入 \(self.rows.count) 个节点，默认全勾选；可直接在列表中修改。"
+                self.activeRegionFilter = nil
+                self.nodeSelection = multiDefaultNodeSelection(self.rows)
+                let skippedMeta = max(0, self.rows.count - (self.nodeSelection?.count ?? 0))
+                self.reloadVisibleRows()
+                self.status.stringValue = skippedMeta > 0
+                    ? "已载入 \(self.rows.count) 个节点，已自动跳过 \(skippedMeta) 个信息项；可点「秒测延迟」0流量排雷。"
+                    : "已载入 \(self.rows.count) 个节点，默认全勾选；可点「秒测延迟」0流量快速排雷。"
                 self.updateControls(); self.refreshGroups(nil)
             }
         }
@@ -4951,7 +5192,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let activeTesting: Set<MultiIdentity> = busy ? Set(rows.filter { runIdentities.contains($0.identity) && $0.state == "等待" }.map(\.identity)) : []
         visibleRows = multiVisibleRows(rows, query: nodeSearch.stringValue, statusFilter: statusFilter,
                                        activeIdentities: activeTesting, sortColumn: busy ? nil : sortColumnIdentifier,
-                                       sortAscending: sortColumnAscending)
+                                       sortAscending: sortColumnAscending, regionFilter: activeRegionFilter)
         resultTable.reloadData()
         if let highlighted = highlighted, let row = visibleRows.firstIndex(where: { rows[$0].identity == highlighted }) {
             resultTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
@@ -5321,6 +5562,120 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         startManual(loadTestButton)
     }
 
+    private func buildProbeJobs(from batch: MultiPreparedBatch, targetIdentities: Set<MultiIdentity>) -> [BatchProbeProfileJob] {
+        var jobs: [BatchProbeProfileJob] = []
+        for profile in batch.profiles {
+            let names = Set(profile.names.filter { targetIdentities.contains(MultiIdentity(profile: profile.option.id, node: $0)) })
+            guard !names.isEmpty else { continue }
+            jobs.append(BatchProbeProfileJob(
+                profileIdentity: profile.option.id,
+                yamlSnapshot: profile.data,
+                allowedNodeNames: names,
+                latencyTimeout: "2s",
+                serverURL: nil
+            ))
+        }
+        return jobs
+    }
+
+    @objc private func startInstantProbe(_ sender: Any?) {
+        window?.makeFirstResponder(nil)
+        guard !busy, !groupRefreshInFlight, !closed, !selected.isEmpty,
+              let batch = selectionPreview else { return }
+        if viewMode == .history { setViewMode(.live, announce: false) }
+        guard let executable = workerURL() else {
+            status.stringValue = "测速组件缺失或不可执行，无法执行秒测延迟。"
+            return
+        }
+        let selectedTargets = (nodeSelection?.isEmpty == false) ? nodeSelection! : multiDefaultNodeSelection(rows)
+        let probeJobs = buildProbeJobs(from: batch, targetIdentities: selectedTargets)
+        guard !probeJobs.isEmpty else {
+            status.stringValue = "没有可探测的节点，请先勾选节点。"
+            return
+        }
+        cancelled = false
+        probingActive = true
+        busy = true
+        funnelStage = 0
+        funnelUsedStage0 = false
+        probeTotalCount = selectedTargets.count
+        probeDoneCount = 0
+        probeAliveCount = 0
+        for i in rows.indices {
+            if selectedTargets.contains(rows[i].identity) {
+                rows[i].probeAlive = nil
+                rows[i].probeLatencyMs = nil
+                rows[i].probeJitterMs = nil
+                rows[i].probeHeadAttempts = nil
+                rows[i].probeHeadSuccesses = nil
+                rows[i].probeNodeType = nil
+                if rows[i].measurement == nil { rows[i].state = "探活中" }
+            }
+        }
+        reloadVisibleRows(preserving: highlightedIdentity())
+        status.stringValue = "⚡ 正在 0 流量高并发秒测 \(probeTotalCount) 个节点的延迟与连通性…"
+        startTestingMotionTimerIfNeeded()
+        updateControls()
+        let runner = MultiBatchProbeRunner(
+            executable: executable,
+            jobs: probeJobs,
+            parallel: 24,
+            onNode: { [weak self] profileID, outcome in
+                guard let self, !self.closed, self.probingActive else { return }
+                let ident = MultiIdentity(profile: profileID, node: outcome.nodeName)
+                self.probeDoneCount += 1
+                if outcome.alive { self.probeAliveCount += 1 }
+                if let idx = self.rows.firstIndex(where: { $0.identity == ident }) {
+                    self.rows[idx].probeLatencyMs = outcome.latencyMilliseconds
+                    self.rows[idx].probeJitterMs = outcome.jitterMilliseconds
+                    self.rows[idx].probeHeadAttempts = outcome.headAttempts
+                    self.rows[idx].probeHeadSuccesses = outcome.headSuccesses
+                    self.rows[idx].probeAlive = outcome.alive
+                    self.rows[idx].probeNodeType = outcome.nodeType
+                    if self.rows[idx].measurement == nil {
+                        self.rows[idx].state = outcome.alive ? "存活" : "不可用"
+                    }
+                    if let visRow = self.visibleRows.firstIndex(of: idx) {
+                        self.resultTable.reloadData(forRowIndexes: IndexSet(integer: visRow),
+                                                    columnIndexes: IndexSet(integersIn: 0..<self.resultTable.numberOfColumns))
+                    }
+                }
+                self.status.stringValue = "⚡ 0流量秒扫：已完成 \(self.probeDoneCount)/\(self.probeTotalCount)（存活 \(self.probeAliveCount)）"
+                self.updateDockAndProgressState()
+            },
+            onFinish: { [weak self] wasCancelled, _ in
+                guard let self, !self.closed else { return }
+                self.probeRunner = nil
+                self.probingActive = false
+                self.busy = false
+                self.stopTestingMotionTimer()
+                for i in self.rows.indices where self.rows[i].state == "探活中" {
+                    self.rows[i].state = wasCancelled ? "已取消" : "不可用"
+                    if !wasCancelled && self.rows[i].probeAlive == nil {
+                        self.rows[i].probeAlive = false
+                    }
+                }
+                self.clearSortColumn()
+                let highlighted = self.highlightedIdentity()
+                self.rows = multiRank(self.rows)
+                self.reloadVisibleRows(preserving: highlighted)
+                if wasCancelled {
+                    self.status.stringValue = "⚡ 秒测延迟已停止（已扫 \(self.probeDoneCount)/\(self.probeTotalCount)，存活 \(self.probeAliveCount)）。"
+                } else {
+                    self.autopilotEventLog.append(TelemetryAutopilotEvent(
+                        timestamp: Date().timeIntervalSince1970,
+                        kind: "probe",
+                        summary: "0流量秒测延迟：扫描 \(self.probeTotalCount) 节点，存活 \(self.probeAliveCount) 个"
+                    ))
+                    self.status.stringValue = "⚡ 0流量秒扫完成：\(self.probeAliveCount)/\(self.probeTotalCount) 节点存活，已按延迟升序排列（未消耗下载流量）。"
+                }
+                self.updateControls()
+            }
+        )
+        probeRunner = runner
+        runner.start()
+    }
+
     @objc private func startFunnelTest(_ sender: Any?) {
         window?.makeFirstResponder(nil)
         if viewMode == .history && (!historySelection.isEmpty || resultTable.selectedRowIndexes.count > 1) {
@@ -5331,15 +5686,159 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
         }
         guard !busy, !groupRefreshInFlight, !closed, !selected.isEmpty,
-              selectionPreview != nil, !(nodeSelection?.isEmpty ?? true),
+              let preview = selectionPreview, let selection = nodeSelection, !selection.isEmpty,
               let quickIndex = sizeValues.firstIndex(of: 1 * 1_048_576) else { return }
         if viewMode == .history { setViewMode(.live, announce: false) }
         disarm(); pendingWinner = nil; pendingManual = nil
         parallelBox.stringValue = "6"; modePopup.selectItem(at: 0); sizePopup.selectItem(at: quickIndex)
-        funnelStage = 1; funnelPromotedSelection = nil
+#if !MULTI_UI_TEST
+        let eligibleChecked = rows.filter { selection.contains($0.identity) && multiAutomaticNodeIsCandidate($0.nodeName) }
+        if eligibleChecked.count > multiFunnelStage0Threshold, let executable = workerURL() {
+            let stage0Targets = Set(eligibleChecked.map(\.identity))
+            let probeJobs = buildProbeJobs(from: preview, targetIdentities: stage0Targets)
+            if !probeJobs.isEmpty {
+                cancelled = false
+                probingActive = true
+                busy = true
+                funnelStage = -1
+                funnelUsedStage0 = true
+                funnelPromotedSelection = nil
+                probeTotalCount = stage0Targets.count
+                probeDoneCount = 0
+                probeAliveCount = 0
+                for i in rows.indices {
+                    rows[i].measurement = nil
+                    rows[i].stage1Score = nil
+                    if stage0Targets.contains(rows[i].identity) {
+                        rows[i].probeAlive = nil
+                        rows[i].probeLatencyMs = nil
+                        rows[i].probeJitterMs = nil
+                        rows[i].probeHeadAttempts = nil
+                        rows[i].probeHeadSuccesses = nil
+                        rows[i].probeNodeType = nil
+                        rows[i].state = "探活中"
+                    } else {
+                        rows[i].state = "未勾选"
+                    }
+                }
+                reloadVisibleRows(preserving: highlightedIdentity())
+                status.stringValue = "① 正在 0 流量秒扫 \(probeTotalCount) 个节点，筛出前 \(multiFunnelStage0MaxPromoted) 低延迟节点进入海选…"
+                startTestingMotionTimerIfNeeded()
+                updateControls()
+                let runner = MultiBatchProbeRunner(
+                    executable: executable,
+                    jobs: probeJobs,
+                    parallel: 24,
+                    onNode: { [weak self] profileID, outcome in
+                        guard let self, !self.closed, self.probingActive else { return }
+                        let ident = MultiIdentity(profile: profileID, node: outcome.nodeName)
+                        self.probeDoneCount += 1
+                        if outcome.alive { self.probeAliveCount += 1 }
+                        if let idx = self.rows.firstIndex(where: { $0.identity == ident }) {
+                            self.rows[idx].probeLatencyMs = outcome.latencyMilliseconds
+                            self.rows[idx].probeJitterMs = outcome.jitterMilliseconds
+                            self.rows[idx].probeHeadAttempts = outcome.headAttempts
+                            self.rows[idx].probeHeadSuccesses = outcome.headSuccesses
+                            self.rows[idx].probeAlive = outcome.alive
+                            self.rows[idx].probeNodeType = outcome.nodeType
+                            self.rows[idx].state = outcome.alive ? "存活" : "秒扫不可用"
+                            if let visRow = self.visibleRows.firstIndex(of: idx) {
+                                self.resultTable.reloadData(forRowIndexes: IndexSet(integer: visRow),
+                                                            columnIndexes: IndexSet(integersIn: 0..<self.resultTable.numberOfColumns))
+                            }
+                        }
+                        self.status.stringValue = "① 0流量秒扫：\(self.probeDoneCount)/\(self.probeTotalCount)（存活 \(self.probeAliveCount)）"
+                        self.updateDockAndProgressState()
+                    },
+                    onFinish: { [weak self] wasCancelled, hadFailure in
+                        guard let self, !self.closed else { return }
+                        self.probeRunner = nil
+                        self.probingActive = false
+                        self.busy = false
+                        self.stopTestingMotionTimer()
+                        if wasCancelled || self.cancelled {
+                            self.funnelStage = 0; self.funnelUsedStage0 = false; self.funnelPromotedSelection = nil
+                            for i in self.rows.indices where self.rows[i].state == "探活中" { self.rows[i].state = "已取消" }
+                            self.reloadVisibleRows(preserving: self.highlightedIdentity())
+                            self.status.stringValue = "智能漏斗已在秒扫阶段停止。"
+                            self.updateControls()
+                            return
+                        }
+                        for i in self.rows.indices where self.rows[i].state == "探活中" {
+                            self.rows[i].probeAlive = false
+                            self.rows[i].state = "秒扫不可用"
+                        }
+                        let aliveSorted = self.rows
+                            .filter { stage0Targets.contains($0.identity) && $0.probeAlive == true && $0.probeLatencyMs != nil }
+                            .sorted { a, b in
+                                let la = a.probeLatencyMs ?? Double.infinity
+                                let lb = b.probeLatencyMs ?? Double.infinity
+                                return la == lb ? a.index < b.index : la < lb
+                            }
+                        if aliveSorted.isEmpty {
+                            if hadFailure {
+                                // Fallback gracefully to Stage 1 if worker does not support -batch-v1.
+                                self.funnelStage = 1; self.funnelUsedStage0 = false; self.funnelPromotedSelection = nil
+                                self.currentRunSource = .funnelStage1
+                                self.updateControls()
+                                self.startManual(self.funnelButton)
+                            } else {
+                                self.funnelStage = 0; self.funnelUsedStage0 = false; self.funnelPromotedSelection = nil
+                                self.rows = multiRank(self.rows)
+                                self.reloadVisibleRows(preserving: self.highlightedIdentity())
+                                self.status.stringValue = "① 0流量秒扫未发现存活节点，已跳过下载测速（节省全部流量）。"
+                                self.updateControls()
+                            }
+                            return
+                        }
+                        let promoted = Set(aliveSorted.prefix(multiFunnelStage0MaxPromoted).map(\.identity))
+                        for i in self.rows.indices where stage0Targets.contains(self.rows[i].identity) && !promoted.contains(self.rows[i].identity) {
+                            if self.rows[i].probeAlive == true {
+                                self.rows[i].state = "秒扫未晋级"
+                            }
+                        }
+                        self.funnelStage = 1
+                        self.funnelPromotedSelection = promoted
+                        self.currentRunSource = .funnelStage1
+                        self.updateControls()
+                        self.startFunnelStage1WithOverride(promoted)
+                    }
+                )
+                probeRunner = runner
+                runner.start()
+                return
+            }
+        }
+#endif
+        funnelStage = 1; funnelUsedStage0 = false; funnelPromotedSelection = nil
         currentRunSource = .funnelStage1
         updateControls()
         startManual(funnelButton)
+    }
+
+    private func startFunnelStage1WithOverride(_ overrideSelection: Set<MultiIdentity>) {
+        guard !busy, !groupRefreshInFlight, !closed, let token = schedule.beginManualRun() else { return }
+        activeRunKind = .normal
+        cancelled = false; runFailure = false; runScheduled = false; runCapture = nil
+        pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false; activeToken = token
+        let switching = autoSwitch.state == .on
+        requestedSwitchCapture = switching ? selectedGroupCapture() : nil
+        prepare(nodeSelection: overrideSelection,
+                statusMessage: "① 秒扫完成（存活 \(probeAliveCount)），前 \(overrideSelection.count) 低延迟节点进入 ② 1MiB 海选…") { [weak self] batch in
+            guard let self = self, !self.closed else { return }
+            guard self.allowed(token, scheduled: false), let batch = batch, self.describe(batch) != nil,
+                  !switching || !self.switchOutcomeUnknown else {
+                self.funnelStage = 0; self.funnelUsedStage0 = false; self.funnelPromotedSelection = nil
+                self.disarm(); self.abort(token, "已停止或订阅无效、已变化、超出预算；定时已停止。")
+                return
+            }
+            guard self.allowed(token, scheduled: false),
+                  !switching || !multiBatchIncludesCurrent(batch) || self.requestedSwitchCapture != nil else {
+                self.funnelStage = 0; self.funnelUsedStage0 = false; self.funnelPromotedSelection = nil
+                self.disarm(); self.abort(token, "请先在主界面选择当前订阅的策略组；未开始测速。"); return
+            }
+            self.verifyAndLaunch(batch, token: token, scheduled: false, switching: switching)
+        }
     }
 
     private func heroOrHighlightedRow() -> MultiRow? {
@@ -6626,6 +7125,12 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             status.stringValue = "已停止热切换订阅；未继续应用节点。"
             return
         }
+        if probingActive {
+            probeRunner?.cancel()
+            updateControls()
+            status.stringValue = "正在停止 0 流量秒测延迟…"
+            return
+        }
         if activeRunKind == .patrol { disarmPatrol() } else { disarm() }
         cancelLaunchChecks(); runner?.cancel(); updateControls()
         // The runner may finish synchronously during disarm; keep its final
@@ -6635,7 +7140,21 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
     }
     private func cells(_ row: MultiRow) -> [String] {
-        guard let m = row.measurement else { return ["\(row.index + 1)", row.profileName, row.nodeName, "—", "—", "—", "—", "—", row.state] }
+        guard let m = row.measurement else {
+            if let alive = row.probeAlive {
+                let pType = row.probeNodeType ?? "—"
+                let lat = (alive && row.probeLatencyMs != nil) ? String(format: "%.1f ms", row.probeLatencyMs!) : "超时"
+                let jit = (alive && row.probeJitterMs != nil) ? String(format: "%.1f ms", row.probeJitterMs!) : "—"
+                let fail: String
+                if let att = row.probeHeadAttempts, att > 0, let ok = row.probeHeadSuccesses {
+                    fail = String(format: "%.0f%%", 100.0 * Double(att - ok) / Double(att))
+                } else {
+                    fail = "—"
+                }
+                return ["\(row.index + 1)", row.profileName, row.nodeName, pType, "—", lat, fail, jit, row.state]
+            }
+            return ["\(row.index + 1)", row.profileName, row.nodeName, "—", "—", "—", "—", "—", row.state]
+        }
         let failures = m.headAttempts > 0 ? 100.0 * Double(m.headAttempts - m.headSuccesses) / Double(m.headAttempts) : 100
         let speed = String(format: "%.2f MiB/s", m.downloadBytesPerSecond / 1_048_576)
         let latency = String(format: "%.1f ms", m.latencyMilliseconds)
@@ -6925,6 +7444,13 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             field.toolTip = String(format: "HEAD 延迟 %.1f ms", m.latencyMilliseconds)
             return centeredCell(field, align: .right)
         }
+        if id == "latency", item.measurement == nil, let alive = item.probeAlive {
+            let latVal = item.probeLatencyMs ?? 0
+            let latColor: NSColor = !alive ? MultiPalette.danger : (latVal <= 80 ? MultiPalette.success : (latVal >= 260 ? MultiPalette.warning : MultiPalette.text))
+            let field = label(text, size: 11.5, color: latColor, monospacedDigits: true)
+            field.toolTip = alive ? String(format: "0 流量探活延迟 %.1f ms（尚未下载测速）", latVal) : "0 流量探活超时/不可用"
+            return centeredCell(field, align: .right)
+        }
         if id == "score" {
             let hasScore = item.eligibleScore != nil
             if hasScore {
@@ -6937,7 +7463,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 let badge = testingScoreBadge(for: item)
                 return badgeCell(badge.text, textColor: badge.color, fillColor: .clear,
                                  font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold), align: .right, labelTag: 9001)
-            } else if text.contains("失败") || text.contains("未完成") || text.contains("无效") {
+            } else if item.measurement == nil && text == "存活" {
+                return badgeCell("● 存活", textColor: MultiPalette.success, fillColor: .clear,
+                                 font: .systemFont(ofSize: 11, weight: .semibold), align: .right)
+            } else if text.contains("失败") || text.contains("未完成") || text.contains("无效") || text.contains("不可用") {
                 let cell = badgeCell(text, textColor: MultiPalette.danger, fillColor: .clear,
                                      font: .systemFont(ofSize: 11, weight: .semibold), align: .right)
                 if item.measurement == nil && item.state.hasPrefix("初筛") {
@@ -7117,7 +7646,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             selectedProfiles: selected,
             selectedOnly: historySelectedOnly,
             sortColumn: historySortColumn,
-            sortAscending: historySortAscending
+            sortAscending: historySortAscending,
+            regionFilter: historyRegionFilter
         )
         if viewMode == .history {
             resultTable.reloadData()
@@ -7139,7 +7669,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func updateHistoryChampionCard() {
-        champTagLabel?.stringValue = "长效优选 · \(historyWindow.title)"
+        let autopilotSuffix = (patrolSchedule.isArmed && patrolAutoSwitch.state == .on) ? " · 自动托管中" : ""
+        champTagLabel?.stringValue = "长效优选 · \(historyWindow.title)" + autopilotSuffix
         let canSwitchAction = !busy && !groupRefreshInFlight && !switchOutcomeUnknown
         func styleHistoryPill(_ text: String, style: MultiClearGlassStyle, ink: NSColor) {
             champReadyLabel.stringValue = text
@@ -7851,6 +8382,12 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if sameProfileProbedFailures >= 2 {
                 healthProbeStatusText = "● 备选均超时，疑似断网暂缓切换"
                 healthProbeStatusColor = MultiPalette.warning
+                autopilotEventLog.append(TelemetryAutopilotEvent(
+                    timestamp: Date().timeIntervalSince1970,
+                    kind: "offline_guard",
+                    summary: "断网保护暂缓：原节点 \(failingNode) 与备选均超时",
+                    nodeName: failingNode
+                ))
                 updatePatrolStatusText()
             }
             return
@@ -7870,6 +8407,12 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 failoverInFlight = false
                 healthProbeStatusText = "● 多节点超时，疑似本地断网暂缓秒切"
                 healthProbeStatusColor = MultiPalette.warning
+                autopilotEventLog.append(TelemetryAutopilotEvent(
+                    timestamp: Date().timeIntervalSince1970,
+                    kind: "offline_guard",
+                    summary: "断网保护暂缓：同订阅备选连续超时，跳过跨订阅秒切",
+                    nodeName: failingNode
+                ))
                 updatePatrolStatusText()
                 return
             }
@@ -7911,6 +8454,12 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let nowEpoch = Date().timeIntervalSince1970
             lastAutopilotSwitchAt = nowEpoch
             if isFailover { lastFailoverSwitchAt = nowEpoch }
+            autopilotEventLog.append(TelemetryAutopilotEvent(
+                timestamp: nowEpoch,
+                kind: isFailover ? "failover" : "switch",
+                summary: reasonSummary,
+                nodeName: nodeName
+            ))
             pendingWinner = nil
             pendingManual = MultiPickerChoice(profile: profile, node: nodeName)
             status.stringValue = reasonSummary
@@ -7988,6 +8537,12 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                                     let nowEpoch = Date().timeIntervalSince1970
                                     self.lastAutopilotSwitchAt = nowEpoch
                                     if isFailover { self.lastFailoverSwitchAt = nowEpoch }
+                                    self.autopilotEventLog.append(TelemetryAutopilotEvent(
+                                        timestamp: nowEpoch,
+                                        kind: isFailover ? "failover" : "switch",
+                                        summary: reasonSummary,
+                                        nodeName: nodeName
+                                    ))
                                     self.dockConfirmedUntil = Date().addingTimeInterval(2.6)
                                     self.patrolLastSummaryText = isFailover ? "已秒切至 \(nodeName)" : "已切优至 \(nodeName)"
                                     self.abort(token, reasonSummary)

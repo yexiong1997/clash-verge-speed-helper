@@ -903,3 +903,259 @@ private final class DirectWorker: @unchecked Sendable {
         }
     }
 }
+
+public struct BatchProbeOutcome: Equatable, Sendable {
+    public let nodeName: String
+    public let nodeType: String
+    public let headAttempts: Int
+    public let headSuccesses: Int
+    public let latencyMilliseconds: Double
+    public let jitterMilliseconds: Double
+    public let alive: Bool
+
+    public init(
+        nodeName: String,
+        nodeType: String,
+        headAttempts: Int,
+        headSuccesses: Int,
+        latencyMilliseconds: Double,
+        jitterMilliseconds: Double,
+        alive: Bool
+    ) {
+        self.nodeName = nodeName
+        self.nodeType = nodeType
+        self.headAttempts = headAttempts
+        self.headSuccesses = headSuccesses
+        self.latencyMilliseconds = latencyMilliseconds
+        self.jitterMilliseconds = jitterMilliseconds
+        self.alive = alive
+    }
+}
+
+public struct BatchProbeProfileJob: Sendable {
+    public let profileIdentity: Data
+    public let yamlSnapshot: Data
+    public let allowedNodeNames: Set<String>
+    public let latencyTimeout: String
+    public let serverURL: String?
+
+    public init(
+        profileIdentity: Data,
+        yamlSnapshot: Data,
+        allowedNodeNames: Set<String>,
+        latencyTimeout: String = "2s",
+        serverURL: String? = nil
+    ) {
+        self.profileIdentity = profileIdentity.withUnsafeBytes { Data($0) }
+        self.yamlSnapshot = yamlSnapshot.withUnsafeBytes { Data($0) }
+        self.allowedNodeNames = allowedNodeNames
+        self.latencyTimeout = latencyTimeout
+        self.serverURL = serverURL
+    }
+}
+
+/// Runs single-process NDJSON `-batch-v1 -batch-mode probe` per profile for
+/// 0-download-byte multi-node connectivity & steady latency scanning.
+public final class MultiBatchProbeRunner: @unchecked Sendable {
+    public typealias NodeCallback = (Data, BatchProbeOutcome) -> Void
+    public typealias FinishCallback = (Bool, Bool) -> Void // (cancelled, hadFailure)
+
+    private struct RawProbeLine: Decodable {
+        let version: Int
+        let mode: String
+        let node_name: String
+        let node_type: String
+        let head_attempts: Int
+        let head_successes: Int
+        let latency_ms: Double
+        let jitter_ms: Double
+        let alive: Bool
+    }
+
+    private let executable: URL
+    private let jobs: [BatchProbeProfileJob]
+    private let parallel: Int
+    private let onNode: NodeCallback
+    private let onFinish: FinishCallback
+
+    private let lock = NSLock()
+    private var cancelled = false
+    private var activeProcess: Process?
+    private var keepAlive: MultiBatchProbeRunner?
+
+    public init(
+        executable: URL,
+        jobs: [BatchProbeProfileJob],
+        parallel: Int = 24,
+        onNode: @escaping NodeCallback,
+        onFinish: @escaping FinishCallback
+    ) {
+        self.executable = executable
+        self.jobs = jobs
+        self.parallel = max(1, min(32, parallel))
+        self.onNode = onNode
+        self.onFinish = onFinish
+    }
+
+    public func start() {
+        lock.lock()
+        guard keepAlive == nil else { lock.unlock(); return }
+        keepAlive = self
+        lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.runAll()
+        }
+    }
+
+    public func cancel() {
+        lock.lock()
+        cancelled = true
+        let proc = activeProcess
+        lock.unlock()
+        if let proc, proc.isRunning {
+            let pid = proc.processIdentifier
+            proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                if proc.isRunning && pid > 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+
+    private var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    private static func parseProbeLine(_ data: Data) -> BatchProbeOutcome? {
+        guard !data.isEmpty, data.count <= 4096,
+              data.first == 0x7b, data.last == 0x7d,
+              let decoded = try? JSONDecoder().decode(RawProbeLine.self, from: data),
+              decoded.version == 1, decoded.mode == "probe",
+              !decoded.node_name.isEmpty, !decoded.node_type.isEmpty,
+              decoded.head_attempts > 0,
+              (0...decoded.head_attempts).contains(decoded.head_successes),
+              decoded.latency_ms.isFinite, decoded.latency_ms >= 0,
+              decoded.jitter_ms.isFinite, decoded.jitter_ms >= 0 else { return nil }
+        return BatchProbeOutcome(
+            nodeName: decoded.node_name,
+            nodeType: decoded.node_type,
+            headAttempts: decoded.head_attempts,
+            headSuccesses: decoded.head_successes,
+            latencyMilliseconds: decoded.latency_ms,
+            jitterMilliseconds: decoded.jitter_ms,
+            alive: decoded.alive
+        )
+    }
+
+    private func runAll() {
+        var hadFailure = false
+        for job in jobs {
+            if isCancelled { break }
+            if !runOneProfile(job) {
+                hadFailure = true
+            }
+        }
+        let wasCancelled = isCancelled
+        DispatchQueue.main.async {
+            let finish = self.onFinish
+            self.lock.lock()
+            self.activeProcess = nil
+            self.keepAlive = nil
+            self.lock.unlock()
+            finish(wasCancelled, hadFailure)
+        }
+    }
+
+    private func runOneProfile(_ job: BatchProbeProfileJob) -> Bool {
+        guard executable.isFileURL, !job.yamlSnapshot.isEmpty, !job.allowedNodeNames.isEmpty else { return false }
+        let target = job.serverURL ?? "https://speed.cloudflare.com/__down?bytes=0"
+        let process = Process()
+        process.executableURL = executable
+        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        process.environment = [:]
+        process.arguments = [
+            "-c", "-",
+            "-batch-v1",
+            "-batch-mode", "probe",
+            "-batch-parallel", String(parallel),
+            "-server-url", target,
+            "-max-latency", job.latencyTimeout,
+            "-rename=false",
+        ]
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        process.standardInput = inPipe
+        process.standardOutput = outPipe
+        process.standardError = FileHandle.nullDevice
+
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return false
+        }
+        activeProcess = process
+        lock.unlock()
+
+        do {
+            try process.run()
+        } catch {
+            lock.lock(); activeProcess = nil; lock.unlock()
+            return false
+        }
+
+        // Write YAML snapshot asynchronously to stdin so stdout never deadlocks.
+        let yaml = job.yamlSnapshot
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fh = inPipe.fileHandleForWriting
+            _ = fcntl(fh.fileDescriptor, F_SETNOSIGPIPE, 1)
+            do {
+                try fh.write(contentsOf: yaml)
+            } catch {}
+            try? fh.close()
+        }
+
+        // Stream NDJSON lines from stdout as each node finishes.
+        let outFH = outPipe.fileHandleForReading
+        var lineBuf = Data()
+        var dropLongLine = false
+        while true {
+            let chunk = outFH.availableData
+            if chunk.isEmpty { break }
+            for byte in chunk {
+                if byte == 0x0a {
+                    if !dropLongLine {
+                        if lineBuf.last == 0x0d { lineBuf.removeLast() }
+                        if let outcome = Self.parseProbeLine(lineBuf),
+                           job.allowedNodeNames.contains(outcome.nodeName),
+                           !isCancelled {
+                            let pid = job.profileIdentity
+                            DispatchQueue.main.async {
+                                if !self.isCancelled {
+                                    self.onNode(pid, outcome)
+                                }
+                            }
+                        }
+                    }
+                    lineBuf.removeAll(keepingCapacity: true)
+                    dropLongLine = false
+                } else if !dropLongLine {
+                    if lineBuf.count < 4096 {
+                        lineBuf.append(byte)
+                    } else {
+                        lineBuf.removeAll(keepingCapacity: true)
+                        dropLongLine = true
+                    }
+                }
+            }
+        }
+        try? outFH.close()
+        process.waitUntilExit()
+        lock.lock()
+        if activeProcess === process { activeProcess = nil }
+        lock.unlock()
+        return process.terminationStatus == 0
+    }
+}
