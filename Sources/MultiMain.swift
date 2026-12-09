@@ -2601,9 +2601,11 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let champReadyPillSurface = MultiClearFrostedSurface(style: .darkEmeraldPill, cornerRadius: 11, isCapsule: true)
     private let rowMenu = NSMenu(title: "节点操作")
     private var rowMenuSwitchItem = NSMenuItem()
+    private var rowMenuProbeItem = NSMenuItem()
     private var rowMenuRetestItem = NSMenuItem()
     private var rowMenuCheckOnlyItem = NSMenuItem()
     private var rowMenuFilterProfileItem = NSMenuItem()
+    private var rowMenuFilterRegionItem = NSMenuItem()
     private var rowMenuJumpLiveItem = NSMenuItem()
     private var rowMenuCopyNameItem = NSMenuItem()
     private var rowMenuCopySummaryItem = NSMenuItem()
@@ -3907,14 +3909,16 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             return item
         }
         rowMenuSwitchItem = makeMenuItem("立即切换至此节点", action: #selector(contextSwitchRow(_:)), symbol: "bolt.fill")
+        rowMenuProbeItem = makeMenuItem("0 流量秒测此节点延迟", action: #selector(contextProbeRow(_:)), symbol: "waveform.path.ecg")
         rowMenuRetestItem = makeMenuItem("单独 20MiB 加压复测此节点", action: #selector(contextRetestRow(_:)), symbol: "arrow.clockwise")
         rowMenuCheckOnlyItem = makeMenuItem("仅勾选此节点", action: #selector(contextCheckOnlyRow(_:)), symbol: "checkmark.circle")
         rowMenuFilterProfileItem = makeMenuItem("仅筛选同订阅节点", action: #selector(contextFilterSameProfile(_:)), symbol: "line.3.horizontal.decrease.circle")
+        rowMenuFilterRegionItem = makeMenuItem("仅筛选同地区节点", action: #selector(contextFilterSameRegion(_:)), symbol: "globe")
         rowMenuJumpLiveItem = makeMenuItem("在实时队列中查看", action: #selector(contextJumpToLiveRow(_:)), symbol: "arrow.uturn.left.circle")
         rowMenuCopyNameItem = makeMenuItem("复制节点名称", action: #selector(contextCopyNodeName(_:)), symbol: "doc.on.doc")
         rowMenuCopySummaryItem = makeMenuItem("复制测速摘要", action: #selector(contextCopyRowSummary(_:)), symbol: "list.bullet.rectangle")
-        for item in [rowMenuSwitchItem, rowMenuRetestItem, NSMenuItem.separator(),
-                     rowMenuCheckOnlyItem, rowMenuFilterProfileItem, rowMenuJumpLiveItem,
+        for item in [rowMenuSwitchItem, rowMenuProbeItem, rowMenuRetestItem, NSMenuItem.separator(),
+                     rowMenuCheckOnlyItem, rowMenuFilterProfileItem, rowMenuFilterRegionItem, rowMenuJumpLiveItem,
                      NSMenuItem.separator(), rowMenuCopyNameItem, rowMenuCopySummaryItem] {
             rowMenu.addItem(item)
         }
@@ -4724,17 +4728,23 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let hasRow = targetRow >= 0 && (isHist ? historyVisibleIndices.indices.contains(targetRow) : visibleRows.indices.contains(targetRow))
         let ready = !busy && !groupRefreshInFlight && !closed
         rowMenuCheckOnlyItem.isHidden = false
+        rowMenuProbeItem.isHidden = isHist
         rowMenuFilterProfileItem.isHidden = isHist
         rowMenuJumpLiveItem.isHidden = !isHist
         guard hasRow else {
-            for item in [rowMenuSwitchItem, rowMenuRetestItem, rowMenuCheckOnlyItem, rowMenuFilterProfileItem,
-                         rowMenuJumpLiveItem, rowMenuCopyNameItem, rowMenuCopySummaryItem] {
+            rowMenuFilterRegionItem.isHidden = true
+            for item in [rowMenuSwitchItem, rowMenuProbeItem, rowMenuRetestItem, rowMenuCheckOnlyItem, rowMenuFilterProfileItem,
+                         rowMenuFilterRegionItem, rowMenuJumpLiveItem, rowMenuCopyNameItem, rowMenuCopySummaryItem] {
                 item.isEnabled = false
             }
             return
         }
         if isHist {
             let s = historySummaries[historyVisibleIndices[targetRow]]
+            let region = telemetryClassifyNodeRegion(s.nodeName)
+            rowMenuFilterRegionItem.isHidden = (region == .other)
+            rowMenuFilterRegionItem.title = "仅筛选「\(region.chipTitle)」地区"
+            rowMenuFilterRegionItem.isEnabled = !busy && region != .other
             let targets = selectedHistoryTargets(preferredRow: targetRow)
             let batchCount = targets.count
             let resolvableTargets = targets.filter { canResolveRegistryOption(for: $0) }
@@ -4757,11 +4767,16 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             rowMenuCopyNameItem.title = "复制节点名称"
             rowMenuCopySummaryItem.title = "复制测速摘要"
             rowMenuSwitchItem.isEnabled = ready && !switchOutcomeUnknown && selectionPreview != nil
+            rowMenuProbeItem.isEnabled = ready && selectionPreview != nil
             rowMenuRetestItem.isEnabled = ready && selectionPreview != nil
             rowMenuCheckOnlyItem.isEnabled = !busy && nodeSelection != nil
             rowMenuFilterProfileItem.isEnabled = !busy && selectionPreview != nil
-            let shortProfile = row.profileName.count > 16 ? String(row.profileName.prefix(16)) + "…" : row.profileName
+            let compactSub = compactProfileName(forProfileID: row.identity.profile, fallbackName: row.profileName)
+            let shortProfile = compactSub.count > 18 ? String(compactSub.prefix(18)) + "…" : compactSub
             rowMenuFilterProfileItem.title = "仅筛选「\(shortProfile)」"
+            rowMenuFilterRegionItem.isHidden = (row.region == .other)
+            rowMenuFilterRegionItem.title = "仅筛选「\(row.region.chipTitle)」地区"
+            rowMenuFilterRegionItem.isEnabled = !busy && row.region != .other
             rowMenuCopyNameItem.isEnabled = true
             rowMenuCopySummaryItem.isEnabled = true
         }
@@ -6081,14 +6096,19 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     @objc private func startInstantProbe(_ sender: Any?) {
         window?.makeFirstResponder(nil)
+        guard !busy, !groupRefreshInFlight, !closed, !selected.isEmpty else { return }
+        if viewMode == .history { setViewMode(.live, announce: false) }
+        let selectedTargets = (nodeSelection?.isEmpty == false) ? nodeSelection! : multiDefaultNodeSelection(rows)
+        launchInstantProbe(targetIdentities: selectedTargets)
+    }
+
+    private func launchInstantProbe(targetIdentities selectedTargets: Set<MultiIdentity>) {
         guard !busy, !groupRefreshInFlight, !closed, !selected.isEmpty,
               let batch = selectionPreview else { return }
-        if viewMode == .history { setViewMode(.live, announce: false) }
         guard let executable = workerURL() else {
             status.stringValue = "测速组件缺失或不可执行，无法执行秒测延迟。"
             return
         }
-        let selectedTargets = (nodeSelection?.isEmpty == false) ? nodeSelection! : multiDefaultNodeSelection(rows)
         let probeJobs = buildProbeJobs(from: batch, targetIdentities: selectedTargets)
         guard !probeJobs.isEmpty else {
             status.stringValue = "没有可探测的节点，请先勾选节点。"
@@ -6457,15 +6477,53 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         status.stringValue = "已仅勾选节点：\(row.nodeName)"
     }
 
+    @objc private func contextProbeRow(_ sender: Any?) {
+        let targetRow = resultTable.clickedRow >= 0 ? resultTable.clickedRow : resultTable.selectedRow
+        guard !busy, !groupRefreshInFlight, !closed, viewMode == .live,
+              visibleRows.indices.contains(targetRow), rows.indices.contains(visibleRows[targetRow]) else { return }
+        let row = rows[visibleRows[targetRow]]
+        launchInstantProbe(targetIdentities: [row.identity])
+    }
+
     @objc private func contextFilterSameProfile(_ sender: Any?) {
         let targetRow = resultTable.clickedRow >= 0 ? resultTable.clickedRow : resultTable.selectedRow
         guard !busy, viewMode == .live,
               visibleRows.indices.contains(targetRow), rows.indices.contains(visibleRows[targetRow]) else { return }
-        let profileName = rows[visibleRows[targetRow]].profileName
-        nodeSearch.stringValue = profileName
+        let row = rows[visibleRows[targetRow]]
+        let compactSub = compactProfileName(forProfileID: row.identity.profile, fallbackName: row.profileName)
+        let searchQuery: String
+        if let opt = registry.first(where: { $0.id == row.identity.profile }) {
+            let dupCount = registry.filter { $0.name == opt.name }.count
+            searchQuery = dupCount > 1 ? "\(opt.name) \(String(opt.uid.prefix(4)))" : opt.name
+        } else {
+            searchQuery = row.profileName
+        }
+        nodeSearch.stringValue = searchQuery
         reloadVisibleRows()
         updateControls()
-        status.stringValue = "已筛选订阅：\(profileName)（共 \(visibleRows.count) 个节点）"
+        status.stringValue = "已筛选订阅：\(compactSub)（共 \(visibleRows.count) 个节点）"
+    }
+
+    @objc private func contextFilterSameRegion(_ sender: Any?) {
+        let targetRow = resultTable.clickedRow >= 0 ? resultTable.clickedRow : resultTable.selectedRow
+        guard !busy, targetRow >= 0 else { return }
+        if viewMode == .history {
+            guard historyVisibleIndices.indices.contains(targetRow) else { return }
+            let region = telemetryClassifyNodeRegion(historySummaries[historyVisibleIndices[targetRow]].nodeName)
+            guard region != .other else { return }
+            historyRegionFilter = region
+            reloadVisibleHistoryRows()
+            updateControls()
+            status.stringValue = "已筛选长效优选地区：\(region.chipTitle)（共 \(historyVisibleIndices.count) 个候选）"
+            return
+        }
+        guard visibleRows.indices.contains(targetRow), rows.indices.contains(visibleRows[targetRow]) else { return }
+        let region = rows[visibleRows[targetRow]].region
+        guard region != .other else { return }
+        activeRegionFilter = region
+        reloadVisibleRows()
+        updateControls()
+        status.stringValue = "已筛选地区：\(region.chipTitle)（共 \(visibleRows.count) 个节点）"
     }
 
     @objc private func contextJumpToLiveRow(_ sender: Any?) {

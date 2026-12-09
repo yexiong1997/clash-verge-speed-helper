@@ -541,6 +541,11 @@ extension MultiAppDelegate {
         check("nodeCount pill displays filtered match count when narrowed",
               nodeCount.stringValue.contains("筛出") && nodeCount.stringValue.contains("已勾"))
         _ = handleTableEscapeKey()
+        resultTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        updateRowContextMenu()
+        check("live context menu exposes 0-traffic single-node probe and region filter",
+              !rowMenuProbeItem.isHidden && rowMenuProbeItem.isEnabled &&
+              !rowMenuFilterRegionItem.isHidden && rowMenuFilterRegionItem.title.contains("香港"))
         check("healthStatusPill supports native accessibilityPerformPress",
               healthStatusPill.accessibilityPerformPress())
         updateTrayMenu()
