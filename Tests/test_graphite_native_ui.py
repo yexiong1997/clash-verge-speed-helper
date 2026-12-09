@@ -517,6 +517,13 @@ extension MultiAppDelegate {
         rootView.layoutSubtreeIfNeeded()
         check("patrolStatusLabel remains visible and compact at 1080px width",
               !patrolStatusLabel.isHidden && patrolStatusLabel.stringValue.contains("MiB") && rootView.fittingSize.width <= 1080.0)
+        check("multiDisplayNodeName strips tofu TW flag while preserving label or [TW] fallback",
+              multiDisplayNodeName("🇹🇼 台湾 | 避免晚高峰使用") == "台湾 | 避免晚高峰使用" &&
+              multiDisplayNodeName("🇹🇼 01") == "[TW] 01" &&
+              multiDisplayNodeName("🇯🇵 日本东京 01") == "🇯🇵 日本东京 01")
+        check("multiVisibleRows supports multi-token search across node, protocol, and region",
+              multiVisibleRows(probedRows, query: "hk trojan").count == 1 &&
+              multiVisibleRows(probedRows, query: "美国 vless").count == 1)
         check("healthStatusPill supports native accessibilityPerformPress",
               healthStatusPill.accessibilityPerformPress())
         updateTrayMenu()

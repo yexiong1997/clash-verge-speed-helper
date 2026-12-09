@@ -609,6 +609,34 @@ enum MultiActiveRunKind: Equatable {
     case patrol
 }
 
+func multiDisplayNodeName(_ raw: String) -> String {
+    let twFlag = "\u{1F1F9}\u{1F1FC}"
+    guard raw.contains(twFlag) else { return raw }
+    let stripped = raw.replacingOccurrences(of: twFlag, with: "")
+    let lower = stripped.lowercased()
+    let hasTaiwanLabel = stripped.contains("台湾") || stripped.contains("台灣") || stripped.contains("台北") ||
+        stripped.contains("台中") || stripped.contains("高雄") || lower.contains("taiwan") ||
+        lower.range(of: #"(^|[^a-z0-9])tw([^a-z0-9]|$)"#, options: .regularExpression) != nil
+    if hasTaiwanLabel {
+        return stripped.replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+    return raw.replacingOccurrences(of: twFlag, with: "[TW]")
+        .replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
+        .trimmingCharacters(in: .whitespaces)
+}
+
+func multiSearchTokens(_ query: String) -> [String] {
+    query.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { !$0.isEmpty }
+}
+
+func multiMatchesSearchTokens(_ tokens: [String], fields: [String]) -> Bool {
+    guard !tokens.isEmpty else { return true }
+    return tokens.allSatisfy { token in
+        fields.contains { !$0.isEmpty && $0.localizedCaseInsensitiveContains(token) }
+    }
+}
+
 func multiVisibleHistoryIndices(
     _ summaries: [TelemetryNodeSummary],
     query: String,
@@ -618,19 +646,19 @@ func multiVisibleHistoryIndices(
     sortAscending: Bool = false,
     regionFilter: TelemetryNodeRegion? = nil
 ) -> [Int] {
-    let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let tokens = multiSearchTokens(query)
     var indices = summaries.indices.filter { idx in
         let item = summaries[idx]
         if selectedOnly && !selectedProfiles.contains(item.identity.profile) {
             return false
         }
-        if let rf = regionFilter, telemetryClassifyNodeRegion(item.nodeName) != rf {
+        let region = telemetryClassifyNodeRegion(item.nodeName)
+        if let rf = regionFilter, region != rf {
             return false
         }
-        guard term.isEmpty ||
-                item.nodeName.localizedCaseInsensitiveContains(term) ||
-                item.profileName.localizedCaseInsensitiveContains(term) ||
-                item.nodeType.localizedCaseInsensitiveContains(term) else {
+        guard multiMatchesSearchTokens(tokens, fields: [
+            item.nodeName, item.profileName, item.profileUID, item.nodeType, region.chipTitle, region.rawValue
+        ]) else {
             return false
         }
         return true
@@ -700,14 +728,13 @@ func multiVisibleRows(_ rows: [MultiRow], query: String,
                       sortColumn: String? = nil,
                       sortAscending: Bool = false,
                       regionFilter: TelemetryNodeRegion? = nil) -> [Int] {
-    let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let tokens = multiSearchTokens(query)
     var indices = rows.indices.filter { idx in
         let item = rows[idx]
         if let rf = regionFilter, item.region != rf { return false }
-        let matchesQuery = term.isEmpty ||
-            item.nodeName.localizedCaseInsensitiveContains(term) ||
-            item.profileName.localizedCaseInsensitiveContains(term) ||
-            (item.effectiveNodeType?.localizedCaseInsensitiveContains(term) ?? false)
+        let matchesQuery = multiMatchesSearchTokens(tokens, fields: [
+            item.nodeName, item.profileName, item.effectiveNodeType ?? "", item.region.chipTitle, item.region.rawValue
+        ])
         guard matchesQuery else { return false }
         switch statusFilter {
         case .all:
@@ -2997,7 +3024,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             trayQuickSwitchMenuItem.isEnabled = false
         } else {
             for candidate in topCandidates {
-                let shortName = candidate.nodeName.count > 22 ? String(candidate.nodeName.prefix(22)) + "…" : candidate.nodeName
+                let cleanName = multiDisplayNodeName(candidate.nodeName)
+                let shortName = cleanName.count > 22 ? String(cleanName.prefix(22)) + "…" : cleanName
                 let metric: String
                 if let m = candidate.measurement, let score = candidate.eligibleScore {
                     metric = String(format: "%.1f MiB/s (%.0f分)", m.downloadBytesPerSecond / 1_048_576, score)
@@ -4772,7 +4800,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let isActiveClashRoute = (activeClashNodeIdentity() == item.identity)
         let activeTag = isActiveClashRoute ? "  ·  使用中" : ""
         let shortSub = compactProfileName(forProfileID: item.identity.profile, fallbackName: item.profileName)
-        champNodeLabel.stringValue = item.nodeName
+        champNodeLabel.stringValue = multiDisplayNodeName(item.nodeName)
+        champNodeLabel.toolTip = item.nodeName
         champSubLabel.toolTip = item.profileName
         champQuickSwitchButton.isHidden = false; champRetestButton.isHidden = false
         if isActiveClashRoute {
@@ -7544,7 +7573,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
     private func nodeNameCell(_ name: String, isCurrentActive: Bool, toolTip: String? = nil,
                               tierBadge: (text: String, textColor: NSColor, fillColor: NSColor)? = nil) -> NSView {
-        let field = NSTextField(labelWithString: name)
+        let field = NSTextField(labelWithString: multiDisplayNodeName(name))
         field.font = .systemFont(ofSize: 12.5, weight: isCurrentActive ? .semibold : .medium)
         field.textColor = MultiPalette.text
         field.lineBreakMode = .byTruncatingTail
@@ -8023,7 +8052,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         champRetestButton.isEnabled = !busy && !groupRefreshInFlight && canResolve
         champSparkline.isHidden = true
         champScoreLabel.stringValue = String(format: "%.1f", hero.longTermScore)
-        champNodeLabel.stringValue = hero.nodeName
+        champNodeLabel.stringValue = multiDisplayNodeName(hero.nodeName)
+        champNodeLabel.toolTip = hero.nodeName
         let availPct = Int(round(hero.availabilityRate * 100))
         let shortHeroSub = compactProfileName(forProfileID: hero.identity.profile, fallbackName: hero.profileName, fallbackUID: hero.profileUID)
         champSubLabel.stringValue = "订阅：\(shortHeroSub)\(activeTag)"

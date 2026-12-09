@@ -15,15 +15,27 @@ const RowModel = (() => {
                           (row.score != null && !row.eligible) || (row.speed != null && row.score == null) ||
                           (row.score == null && row.probe_alive === false);
 
+  const REGION_LABELS = {HK: "香港", JP: "日本", SG: "新加坡", US: "美国", TW: "台湾", KR: "韩国", EU: "欧洲", OTHER: "其他"};
+
+  function searchTokens(queryText) {
+    return (queryText || "").trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  }
+
+  function matchesSearch(tokens, fields) {
+    if (!tokens.length) return true;
+    const hay = fields.filter(Boolean).join(" ").toLocaleLowerCase();
+    return tokens.every(tok => hay.includes(tok));
+  }
+
   function bucketCounts(rows, profiles, queryText = "", regionFilter = "all") {
     const selectedProfiles = new Set((profiles || []).filter(p => p.selected).map(p => p.uid));
-    const query = (queryText || "").trim().toLocaleLowerCase();
+    const tokens = searchTokens(queryText);
     const region = regionFilter && regionFilter !== "all" ? regionFilter : null;
     const counts = {all: 0, valid: 0, testing: 0, failed: 0};
     for (const row of (rows || [])) {
       if (!selectedProfiles.has(row.uid)) continue;
       if (region && row.region !== region) continue;
-      if (query && !`${row.name} ${row.profile} ${row.node_type || ""} ${row.uid}`.toLocaleLowerCase().includes(query)) continue;
+      if (!matchesSearch(tokens, [row.name, row.profile, row.node_type, row.uid, row.region, REGION_LABELS[row.region]])) continue;
       counts.all += 1;
       if (isValid(row)) counts.valid += 1;
       if (isTesting(row)) counts.testing += 1;
@@ -34,7 +46,7 @@ const RowModel = (() => {
 
   function visibleRows(rows, profiles, options = {}) {
     const selectedProfiles = new Set(profiles.filter(p => p.selected).map(p => p.uid));
-    const query = (options.query || "").trim().toLocaleLowerCase();
+    const tokens = searchTokens(options.query);
     const status = options.status || "all";
     const region = options.region && options.region !== "all" ? options.region : null;
     const column = columns.has(options.sort) ? options.sort : "score";
@@ -44,7 +56,7 @@ const RowModel = (() => {
     const filtered = rows.map((row, index) => ({row, index})).filter(({row}) => {
       if (!selectedProfiles.has(row.uid)) return false;
       if (region && row.region !== region) return false;
-      if (query && !`${row.name} ${row.profile} ${row.node_type || ""} ${row.uid}`.toLocaleLowerCase().includes(query)) return false;
+      if (!matchesSearch(tokens, [row.name, row.profile, row.node_type, row.uid, row.region, REGION_LABELS[row.region]])) return false;
       if (status === "valid") return isValid(row);
       if (status === "testing") return isTesting(row);
       if (status === "failed") return isFailed(row);
@@ -101,16 +113,13 @@ const RowModel = (() => {
     const selectedProfiles = new Set(profiles.filter(p => p.selected).map(p => p.uid));
     const selectedOnly = options.selectedOnly === true;
     const region = options.region && options.region !== "all" ? options.region : null;
-    const query = (options.query || "").trim().toLocaleLowerCase();
+    const tokens = searchTokens(options.query);
     const column = historyColumns.has(options.sort) ? options.sort : "rank";
     const ascending = options.ascending === true;
     const list = (summaries || []).map((item, index) => ({item, index})).filter(({item}) => {
       if (selectedOnly && !selectedProfiles.has(item.uid)) return false;
       if (region && item.region !== region) return false;
-      if (query) {
-        const hay = `${item.name} ${item.profile} ${item.node_type || ""} ${item.uid}`.toLocaleLowerCase();
-        if (!hay.includes(query)) return false;
-      }
+      if (!matchesSearch(tokens, [item.name, item.profile, item.node_type, item.uid, item.region, REGION_LABELS[item.region]])) return false;
       return true;
     });
     if (column === "rank" && !ascending) return list.map(x => x.item);
