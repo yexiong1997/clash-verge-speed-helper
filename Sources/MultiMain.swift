@@ -2575,6 +2575,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let trayStopScheduleItem = NSMenuItem(title: "停止定时测速", action: #selector(stopScheduleFromTray(_:)), keyEquivalent: "")
     private let trayStopPatrolItem = NSMenuItem(title: "停止智能巡检", action: #selector(stopPatrolFromTray(_:)), keyEquivalent: "")
     private let trayProbeItem = NSMenuItem(title: "⚡ 0流量秒测延迟", action: #selector(probeFromTray(_:)), keyEquivalent: "")
+    private let trayHealthProbeItem = NSMenuItem(title: "探测当前活跃节点延迟", action: #selector(manualHealthProbePressed(_:)), keyEquivalent: "")
+    private let trayUndoSwitchItem = NSMenuItem(title: "切回原节点", action: #selector(undoLastSwitch(_:)), keyEquivalent: "")
     private let trayQuickSwitchMenuItem = NSMenuItem(title: "快速切换 Top 3", action: nil, keyEquivalent: "")
     private let trayQuickSwitchSubmenu = NSMenu(title: "快速切换 Top 3")
     private let trayQuitItem = NSMenuItem(title: "退出应用", action: #selector(quitAppFromTray(_:)), keyEquivalent: "q")
@@ -2877,16 +2879,20 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         trayHeroItem.isEnabled = false
         trayHeroItem.isHidden = true
         trayDetailItem.isEnabled = false
-        for item in [trayToggleWindowItem, trayMinimizeItem, trayProbeItem, trayStopRunItem, trayStopScheduleItem, trayStopPatrolItem, trayQuitItem] {
+        for item in [trayToggleWindowItem, trayMinimizeItem, trayProbeItem, trayHealthProbeItem, trayUndoSwitchItem,
+                     trayStopRunItem, trayStopScheduleItem, trayStopPatrolItem, trayQuitItem] {
             item.target = self
         }
+        trayUndoSwitchItem.isHidden = true
         trayQuickSwitchMenuItem.submenu = trayQuickSwitchSubmenu
         trayMenu.addItem(trayStatusItem)
         trayMenu.addItem(trayHeroItem)
         trayMenu.addItem(trayDetailItem)
         trayMenu.addItem(NSMenuItem.separator())
         trayMenu.addItem(trayQuickSwitchMenuItem)
+        trayMenu.addItem(trayUndoSwitchItem)
         trayMenu.addItem(trayProbeItem)
+        trayMenu.addItem(trayHealthProbeItem)
         trayMenu.addItem(NSMenuItem.separator())
         trayMenu.addItem(trayToggleWindowItem)
         trayMenu.addItem(trayMinimizeItem)
@@ -3012,6 +3018,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             stateLine = "状态：正在热切换订阅…"
         } else if applying {
             stateLine = "状态：正在应用节点切换…"
+        } else if probingActive && probeTotalCount > 0 {
+            stateLine = "状态：0流量秒扫中（\(probeDoneCount)/\(probeTotalCount) · 活 \(probeAliveCount)）"
         } else if busy {
             let total = max(runIdentities.count, currentBatch?.jobCount ?? 0)
             let done = rows.filter { runIdentities.contains($0.identity) && ($0.state == "有效" || $0.state == "无效") }.count
@@ -3026,8 +3034,15 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         trayStatusItem.title = stateLine
         if let best = multiRank(rows).first(where: { $0.eligibleScore != nil }), let m = best.measurement, let score = best.eligibleScore {
-            let shortName = best.nodeName.count > 22 ? String(best.nodeName.prefix(22)) + "…" : best.nodeName
+            let cleanName = multiDisplayNodeName(best.nodeName)
+            let shortName = cleanName.count > 22 ? String(cleanName.prefix(22)) + "…" : cleanName
             trayHeroItem.title = String(format: "最优：%@ · %.1f MiB/s (%.1f)", shortName, m.downloadBytesPerSecond / 1_048_576, score)
+            trayHeroItem.isHidden = false
+        } else if let bestProbed = multiRank(rows).first(where: { $0.probeAlive == true && $0.probeLatencyMs != nil && multiAutomaticNodeIsCandidate($0.nodeName) }),
+                  let lat = bestProbed.probeLatencyMs {
+            let cleanName = multiDisplayNodeName(bestProbed.nodeName)
+            let shortName = cleanName.count > 22 ? String(cleanName.prefix(22)) + "…" : cleanName
+            trayHeroItem.title = String(format: "探活最快：%@ · %.0f ms", shortName, lat)
             trayHeroItem.isHidden = false
         } else {
             trayHeroItem.isHidden = true
@@ -3039,6 +3054,17 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         trayMinimizeItem.state = minimizeToTrayOnClose ? .on : .off
         trayMinimizeButton.state = minimizeToTrayOnClose ? .on : .off
         trayProbeItem.isEnabled = !busy && !groupRefreshInFlight && selectionPreview != nil && !rows.isEmpty
+        trayHealthProbeItem.isEnabled = !busy && !groupRefreshInFlight && groupContext != nil
+        if let undo = lastUndoSwitchChoice {
+            let cleanUndo = multiDisplayNodeName(undo.node)
+            let shortUndo = cleanUndo.count > 16 ? String(cleanUndo.prefix(16)) + "…" : cleanUndo
+            trayUndoSwitchItem.title = "切回原节点（\(shortUndo)）"
+            trayUndoSwitchItem.isHidden = false
+            trayUndoSwitchItem.isEnabled = !busy && !groupRefreshInFlight && !switchOutcomeUnknown
+        } else {
+            trayUndoSwitchItem.isHidden = true
+            trayUndoSwitchItem.isEnabled = false
+        }
         trayQuickSwitchSubmenu.removeAllItems()
         let activeID = activeClashNodeIdentity()
         let topCandidates = multiRank(rows).filter {
@@ -5225,7 +5251,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         if let undo = lastUndoSwitchChoice {
             undoSwitchButton.isHidden = false
-            let shortUndo = undo.node.count > 14 ? String(undo.node.prefix(14)) + "…" : undo.node
+            let cleanUndo = multiDisplayNodeName(undo.node)
+            let shortUndo = cleanUndo.count > 14 ? String(cleanUndo.prefix(14)) + "…" : cleanUndo
             undoSwitchButton.title = "切回 \(shortUndo)"
             undoSwitchButton.isEnabled = !busy && !groupRefreshInFlight && !switchOutcomeUnknown
         } else {

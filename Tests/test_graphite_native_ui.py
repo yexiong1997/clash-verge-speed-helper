@@ -561,8 +561,9 @@ extension MultiAppDelegate {
         check("healthStatusPill supports native accessibilityPerformPress",
               healthStatusPill.accessibilityPerformPress())
         updateTrayMenu()
-        check("tray menu populates Top-3 quick-switch candidates from probed/scored rows",
+        check("tray menu populates Top-3 quick-switch candidates and probed hero summary",
               !trayQuickSwitchSubmenu.autoenablesItems &&
+              !trayHeroItem.isHidden && trayHeroItem.title.contains("探活最快") &&
               trayQuickSwitchMenuItem.isEnabled && trayQuickSwitchSubmenu.items.count == 2 &&
               trayQuickSwitchSubmenu.items[0].title.contains("HK-Fast"))
 
