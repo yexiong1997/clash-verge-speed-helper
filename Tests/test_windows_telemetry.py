@@ -12,10 +12,13 @@ sys.path.insert(0, str(ROOT))
 
 if os.name == "nt":
     from Windows.telemetry_history import (
+        TelemetryAutopilotEvent,
+        TelemetryAutopilotEventLog,
         TelemetryAutopilotPolicy,
         TelemetryHealthEvent,
         TelemetryHistoryStore,
         TelemetrySampleRecord,
+        telemetry_classify_node_region,
         telemetry_compute_health_state,
         telemetry_compute_summaries,
         telemetry_evaluate_patrol_auto_switch,
@@ -397,6 +400,21 @@ class TelemetryHistoryTests(unittest.TestCase):
             ),
             (),
         )
+
+    def test_region_classifier_and_event_log(self):
+        self.assertEqual(telemetry_classify_node_region("🇭🇰 香港 IEPL 01"), "HK")
+        self.assertEqual(telemetry_classify_node_region("HKG-Direct-02"), "HK")
+        self.assertEqual(telemetry_classify_node_region("🇯🇵 东京 BGP 03"), "JP")
+        self.assertEqual(telemetry_classify_node_region("SG-Premium-01"), "SG")
+        self.assertEqual(telemetry_classify_node_region("美国 洛杉矶 01"), "US")
+        self.assertEqual(telemetry_classify_node_region("Australia-Plus-01"), "OTHER")
+        self.assertEqual(telemetry_classify_node_region("🇹🇼 台北 HiNet"), "TW")
+        self.assertEqual(telemetry_classify_node_region("首尔 KR 01"), "KR")
+        self.assertEqual(telemetry_classify_node_region("🇩🇪 法兰克福 01"), "EU")
+        log = TelemetryAutopilotEventLog(capacity=3)
+        for i in range(1, 6):
+            log.append(TelemetryAutopilotEvent(timestamp=float(i), kind="patrol_switch", summary=f"ev{i}", node_name=f"N{i}"))
+        self.assertEqual([e.summary for e in log.events], ["ev5", "ev4", "ev3"])
 
 
 if __name__ == "__main__":

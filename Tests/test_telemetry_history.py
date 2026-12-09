@@ -529,6 +529,24 @@ func makeSample(
             )
             check(fCool.isEmpty, "failover cooldown must suppress rapid retry")
 
+        case "region_classifier_and_event_log":
+            check(telemetryClassifyNodeRegion("🇭🇰 香港 IEPL 01") == .hk, "HK flag/cn")
+            check(telemetryClassifyNodeRegion("HKG-Direct-02") == .hk, "HKG token")
+            check(telemetryClassifyNodeRegion("🇯🇵 东京 BGP 03") == .jp, "JP cn")
+            check(telemetryClassifyNodeRegion("SG-Premium-01") == .sg, "SG token")
+            check(telemetryClassifyNodeRegion("美国 洛杉矶 01") == .us, "US cn")
+            check(telemetryClassifyNodeRegion("LAX-Relay-02") == .us, "LAX token")
+            check(telemetryClassifyNodeRegion("Australia-Plus-01") == .other, "Australia/Plus must not false-match US")
+            check(telemetryClassifyNodeRegion("🇹🇼 台北 HiNet") == .tw, "TW")
+            check(telemetryClassifyNodeRegion("首尔 KR 01") == .kr, "KR")
+            check(telemetryClassifyNodeRegion("🇩🇪 法兰克福 01") == .eu, "EU DE")
+            check(telemetryClassifyNodeRegion("UK-London-01") == .eu, "EU UK")
+            var log = TelemetryAutopilotEventLog(capacity: 3)
+            for i in 1...5 {
+                log.append(TelemetryAutopilotEvent(timestamp: Double(i), kind: "patrol_switch", summary: "ev\(i)", nodeName: "N\(i)"))
+            }
+            check(log.events.count == 3 && log.events.map(\.summary) == ["ev5", "ev4", "ev3"], "ring buffer order/cap")
+
         default:
             check(false, "unknown action \(action)")
         }
@@ -622,6 +640,9 @@ class TelemetryHistoryTests(unittest.TestCase):
 
     def test_autopilot_hysteresis_and_failover(self):
         self.run_action({'action': 'autopilot_hysteresis_and_failover'})
+
+    def test_region_classifier_and_event_log(self):
+        self.run_action({'action': 'region_classifier_and_event_log'})
 
 
 if __name__ == '__main__':

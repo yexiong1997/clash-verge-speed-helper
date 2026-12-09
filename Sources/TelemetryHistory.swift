@@ -1215,6 +1215,139 @@ public func telemetrySelectFailoverCandidates(
     return picked
 }
 
+public enum TelemetryNodeRegion: String, CaseIterable, Sendable {
+    case hk = "HK"
+    case jp = "JP"
+    case sg = "SG"
+    case us = "US"
+    case tw = "TW"
+    case kr = "KR"
+    case eu = "EU"
+    case other = "OTHER"
+
+    public var label: String {
+        switch self {
+        case .hk: return "香港"
+        case .jp: return "日本"
+        case .sg: return "新加坡"
+        case .us: return "美国"
+        case .tw: return "台湾"
+        case .kr: return "韩国"
+        case .eu: return "欧洲"
+        case .other: return "其他"
+        }
+    }
+
+    public var chipTitle: String {
+        switch self {
+        case .hk: return "🇭🇰 香港"
+        case .jp: return "🇯🇵 日本"
+        case .sg: return "🇸🇬 新加坡"
+        case .us: return "🇺🇸 美国"
+        case .tw: return "🇹🇼 台湾"
+        case .kr: return "🇰🇷 韩国"
+        case .eu: return "🇪🇺 欧洲"
+        case .other: return "🌐 其他"
+        }
+    }
+}
+
+private func telemetryASCIIWordTokens(_ text: String) -> Set<String> {
+    var tokens = Set<String>()
+    var current = ""
+    for scalar in text.unicodeScalars {
+        if (scalar.value >= 65 && scalar.value <= 90) || (scalar.value >= 97 && scalar.value <= 122) {
+            current.unicodeScalars.append(scalar)
+        } else if !current.isEmpty {
+            tokens.insert(current.uppercased())
+            current.removeAll(keepingCapacity: true)
+        }
+    }
+    if !current.isEmpty { tokens.insert(current.uppercased()) }
+    return tokens
+}
+
+public func telemetryClassifyNodeRegion(_ nodeName: String) -> TelemetryNodeRegion {
+    let lower = nodeName.lowercased()
+    let tokens = telemetryASCIIWordTokens(nodeName)
+    if nodeName.contains("🇭🇰") || lower.contains("香港") || lower.contains("hong kong") || lower.contains("hongkong") ||
+       !tokens.isDisjoint(with: ["HK", "HKG", "HKT", "HKBN"]) {
+        return .hk
+    }
+    if nodeName.contains("🇯🇵") || lower.contains("日本") || lower.contains("东京") || lower.contains("大阪") ||
+       lower.contains("tokyo") || lower.contains("osaka") || lower.contains("japan") ||
+       !tokens.isDisjoint(with: ["JP", "JPN", "TYO", "NRT", "KIX", "OSA"]) {
+        return .jp
+    }
+    if nodeName.contains("🇸🇬") || lower.contains("新加坡") || lower.contains("狮城") || lower.contains("singapore") ||
+       !tokens.isDisjoint(with: ["SG", "SGP", "SIN"]) {
+        return .sg
+    }
+    if nodeName.contains("🇹🇼") || lower.contains("台湾") || lower.contains("台灣") || lower.contains("台北") ||
+       lower.contains("彰化") || lower.contains("taiwan") || lower.contains("taipei") ||
+       !tokens.isDisjoint(with: ["TW", "TWN", "TPE", "HINET"]) {
+        return .tw
+    }
+    if nodeName.contains("🇺🇸") || lower.contains("美国") || lower.contains("美國") || lower.contains("洛杉矶") ||
+       lower.contains("圣何塞") || lower.contains("硅谷") || lower.contains("西雅图") || lower.contains("纽约") ||
+       lower.contains("芝加哥") || lower.contains("达拉斯") || lower.contains("美西") || lower.contains("美东") ||
+       lower.contains("united states") || lower.contains("america") || lower.contains("silicon") ||
+       !tokens.isDisjoint(with: ["US", "USA", "LAX", "SJC", "SEA", "NYC", "ORD", "DFW", "SFO", "IAD"]) {
+        return .us
+    }
+    if nodeName.contains("🇰🇷") || lower.contains("韩国") || lower.contains("韓國") || lower.contains("首尔") ||
+       lower.contains("春川") || lower.contains("korea") || lower.contains("seoul") ||
+       !tokens.isDisjoint(with: ["KR", "KOR", "SEL", "ICN"]) {
+        return .kr
+    }
+    if nodeName.contains("🇬🇧") || nodeName.contains("🇩🇪") || nodeName.contains("🇫🇷") ||
+       nodeName.contains("🇳🇱") || nodeName.contains("🇨🇭") || nodeName.contains("🇪🇺") ||
+       nodeName.contains("🇮🇪") || nodeName.contains("🇸🇪") || nodeName.contains("🇮🇹") ||
+       lower.contains("英国") || lower.contains("伦敦") || lower.contains("德国") || lower.contains("法兰克福") ||
+       lower.contains("法国") || lower.contains("巴黎") || lower.contains("荷兰") || lower.contains("阿姆斯特丹") ||
+       lower.contains("瑞士") || lower.contains("瑞典") || lower.contains("爱尔兰") || lower.contains("欧洲") ||
+       lower.contains("london") || lower.contains("frankfurt") || lower.contains("germany") ||
+       lower.contains("france") || lower.contains("netherlands") || lower.contains("europe") ||
+       !tokens.isDisjoint(with: ["UK", "GBR", "LON", "LHR", "DE", "DEU", "FRA", "FR", "CDG", "NL", "AMS", "CH", "ZRH", "EU", "IE", "SE", "IT", "ES", "PL"]) {
+        return .eu
+    }
+    return .other
+}
+
+public struct TelemetryAutopilotEvent: Sendable, Equatable {
+    public let timestamp: TimeInterval
+    public let kind: String
+    public let summary: String
+    public let nodeName: String?
+
+    public init(timestamp: TimeInterval, kind: String, summary: String, nodeName: String? = nil) {
+        self.timestamp = timestamp
+        self.kind = kind
+        self.summary = summary
+        self.nodeName = nodeName
+    }
+}
+
+public struct TelemetryAutopilotEventLog: Sendable {
+    public let capacity: Int
+    public private(set) var events: [TelemetryAutopilotEvent] = []
+
+    public init(capacity: Int = 20) {
+        self.capacity = max(1, capacity)
+    }
+
+    public mutating func append(_ event: TelemetryAutopilotEvent) {
+        events.insert(event, at: 0)
+        if events.count > capacity {
+            events.removeLast(events.count - capacity)
+        }
+    }
+
+    public mutating func clear() {
+        events.removeAll()
+    }
+}
+
 private final class TelemetryMainCallback<Value>: @unchecked Sendable {
     private let callback: (Value) -> Void
     init(_ callback: @escaping (Value) -> Void) { self.callback = callback }

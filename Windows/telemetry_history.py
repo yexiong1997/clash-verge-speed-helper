@@ -989,6 +989,147 @@ def telemetry_select_failover_candidates(
     return tuple(picked)
 
 
+REGION_ORDER = ("HK", "JP", "SG", "US", "TW", "KR", "EU", "OTHER")
+REGION_LABELS = {
+    "HK": "香港",
+    "JP": "日本",
+    "SG": "新加坡",
+    "US": "美国",
+    "TW": "台湾",
+    "KR": "韩国",
+    "EU": "欧洲",
+    "OTHER": "其他",
+}
+REGION_CHIPS = {
+    "HK": "🇭🇰 香港",
+    "JP": "🇯🇵 日本",
+    "SG": "🇸🇬 新加坡",
+    "US": "🇺🇸 美国",
+    "TW": "🇹🇼 台湾",
+    "KR": "🇰🇷 韩国",
+    "EU": "🇪🇺 欧洲",
+    "OTHER": "🌐 其他",
+}
+
+
+def _ascii_word_tokens(text):
+    tokens = set()
+    cur = []
+    for ch in text:
+        o = ord(ch)
+        if (65 <= o <= 90) or (97 <= o <= 122):
+            cur.append(ch)
+        elif cur:
+            tokens.add("".join(cur).upper())
+            cur.clear()
+    if cur:
+        tokens.add("".join(cur).upper())
+    return tokens
+
+
+def telemetry_classify_node_region(node_name):
+    name = str(node_name or "")
+    lower = name.lower()
+    tokens = _ascii_word_tokens(name)
+    if (
+        "🇭🇰" in name
+        or "香港" in lower
+        or "hong kong" in lower
+        or "hongkong" in lower
+        or bool(tokens & {"HK", "HKG", "HKT", "HKBN"})
+    ):
+        return "HK"
+    if (
+        "🇯🇵" in name
+        or any(k in lower for k in ("日本", "东京", "大阪", "tokyo", "osaka", "japan"))
+        or bool(tokens & {"JP", "JPN", "TYO", "NRT", "KIX", "OSA"})
+    ):
+        return "JP"
+    if (
+        "🇸🇬" in name
+        or any(k in lower for k in ("新加坡", "狮城", "singapore"))
+        or bool(tokens & {"SG", "SGP", "SIN"})
+    ):
+        return "SG"
+    if (
+        "🇹🇼" in name
+        or any(k in lower for k in ("台湾", "台灣", "台北", "彰化", "taiwan", "taipei"))
+        or bool(tokens & {"TW", "TWN", "TPE", "HINET"})
+    ):
+        return "TW"
+    if (
+        "🇺🇸" in name
+        or any(
+            k in lower
+            for k in (
+                "美国", "美國", "洛杉矶", "圣何塞", "硅谷", "西雅图", "纽约",
+                "芝加哥", "达拉斯", "美西", "美东", "united states", "america", "silicon",
+            )
+        )
+        or bool(tokens & {"US", "USA", "LAX", "SJC", "SEA", "NYC", "ORD", "DFW", "SFO", "IAD"})
+    ):
+        return "US"
+    if (
+        "🇰🇷" in name
+        or any(k in lower for k in ("韩国", "韓國", "首尔", "春川", "korea", "seoul"))
+        or bool(tokens & {"KR", "KOR", "SEL", "ICN"})
+    ):
+        return "KR"
+    if (
+        any(f in name for f in ("🇬🇧", "🇩🇪", "🇫🇷", "🇳🇱", "🇨🇭", "🇪🇺", "🇮🇪", "🇸🇪", "🇮🇹"))
+        or any(
+            k in lower
+            for k in (
+                "英国", "伦敦", "德国", "法兰克福", "法国", "巴黎", "荷兰", "阿姆斯特丹",
+                "瑞士", "瑞典", "爱尔兰", "欧洲", "london", "frankfurt", "germany",
+                "france", "netherlands", "europe",
+            )
+        )
+        or bool(
+            tokens
+            & {
+                "UK", "GBR", "LON", "LHR", "DE", "DEU", "FRA", "FR", "CDG",
+                "NL", "AMS", "CH", "ZRH", "EU", "IE", "SE", "IT", "ES", "PL",
+            }
+        )
+    ):
+        return "EU"
+    return "OTHER"
+
+
+@dataclass(frozen=True)
+class TelemetryAutopilotEvent:
+    timestamp: float
+    kind: str
+    summary: str
+    node_name: str | None = None
+
+
+class TelemetryAutopilotEventLog:
+    def __init__(self, capacity=20):
+        self.capacity = max(1, int(capacity))
+        self.events = []
+
+    def append(self, event):
+        self.events.insert(0, event)
+        if len(self.events) > self.capacity:
+            del self.events[self.capacity:]
+
+    def clear(self):
+        self.events.clear()
+
+    def to_dicts(self):
+        return [
+            {
+                "timestamp": e.timestamp,
+                "kind": e.kind,
+                "summary": e.summary,
+                "node_name": e.node_name,
+            }
+            for e in self.events
+        ]
+
+
 def _is_reparse(path):
     if os.name != "nt":
         return path.is_symlink()

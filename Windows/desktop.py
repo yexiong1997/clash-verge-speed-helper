@@ -34,7 +34,7 @@ from .telemetry_history import (TelemetryHealthEvent, TelemetryHistoryStore,
 _METADATA = (
     "剩余流量", "已用流量", "到期", "流量重置", "重置时间", "距离下次重置", "下次重置",
     "过期时间", "订阅信息", "订阅地址", "更新订阅", "最新网址", "最新域名", "官方网址", "官网",
-    "防失联", "套餐余量",
+    "防失联", "套餐余量", "电报群", "通知群", "使用说明", "倍率说明", "邀请返利", "联系客服",
     "traffic remaining", "remaining traffic", "used traffic",
     "subscription expires", "expiration date", "expire date", "next reset",
 )
