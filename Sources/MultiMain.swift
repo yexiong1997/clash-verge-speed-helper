@@ -2816,6 +2816,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private func setupTrayMenu() {
         trayMenu.removeAllItems()
         trayMenu.autoenablesItems = false
+        trayQuickSwitchSubmenu.autoenablesItems = false
         trayMenu.delegate = self
         trayStatusItem.isEnabled = false
         trayHeroItem.isEnabled = false
@@ -6116,7 +6117,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private func heroOrHighlightedRow() -> MultiRow? {
         let bestScored = multiRank(rows).first { $0.eligibleScore != nil }
         let highlighted: MultiRow? = visibleRows.indices.contains(resultTable.selectedRow) ? rows[visibleRows[resultTable.selectedRow]] : nil
-        return bestScored ?? highlighted ?? rows.first
+        let bestProbed: MultiRow? = rows.filter {
+            $0.probeAlive == true && $0.probeLatencyMs != nil && multiAutomaticNodeIsCandidate($0.nodeName)
+        }.min { ($0.probeLatencyMs ?? .infinity) < ($1.probeLatencyMs ?? .infinity) }
+        return bestScored ?? highlighted ?? bestProbed ?? rows.first
     }
 
     @objc private func switchChampionRoute(_ sender: Any?) {
@@ -7233,7 +7237,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 let optionByID = Dictionary(uniqueKeysWithValues: payload.registry.map { ($0.id, $0) })
                 let updatedProfiles = preview.profiles.map { profile in
                     MultiProfileSnapshot(option: optionByID[profile.option.id] ?? profile.option,
-                                         data: profile.data, version: profile.version, names: profile.names)
+                                         data: profile.data, version: profile.version, names: profile.names,
+                                         nodeTypes: profile.nodeTypes)
                 }
                 self.registry = payload.registry
                 self.selectionPreview = MultiPreparedBatch(

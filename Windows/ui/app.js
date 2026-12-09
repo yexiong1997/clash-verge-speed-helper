@@ -219,11 +219,20 @@ function activeHeroRow() {
     const liveRows = state.rows.filter(r => r.live);
     if (liveRows.length) return liveRows.sort((a, b) => (b.live.bps || 0) - (a.live.bps || 0))[0];
   }
+  const selectedProfileUids = new Set(state.profiles.filter(p => p.selected).map(p => p.uid));
   const bestProbed = state.rows
-    .filter(r => r.eligible && r.probe_alive === true && r.probe_latency != null)
+    .filter(r => selectedProfileUids.has(r.uid) && r.eligible && r.probe_alive === true && r.probe_latency != null)
     .sort((a, b) => a.probe_latency - b.probe_latency)[0];
   if (bestProbed) return bestProbed;
   return vis[0] || null;
+}
+
+function liveHeroActionTarget() {
+  const best = winner();
+  if (best) return best;
+  const hero = activeHeroRow();
+  if (hero && hero.eligible && hero.probe_alive === true) return hero;
+  return null;
 }
 
 function selectedNodes() {
@@ -1405,7 +1414,7 @@ function renderRegionStrip() {
     if (!isHistory && !state.running && !busy) {
       const checked = selectedNodes();
       const deadChecked = checked.filter(r =>
-        r.probe_alive === false || ["无效", "失败", "超时", "不可用", "秒扫不可用", "初筛无效"].includes(r.state)
+        r.probe_alive === false || ["无效", "失败", "超时", "不可用", "秒扫不可用", "初筛无效", "下载未完成"].includes(r.state)
       );
       if (deadChecked.length > 0 && checked.length > deadChecked.length) {
         uncheckDeadBtn.textContent = `剔除 ${deadChecked.length} 死节点`;
@@ -1758,8 +1767,9 @@ function render() {
     $(id).disabled = blocked || unknown;
   }
   const hero = activeHeroRow();
-  const heroReady = viewMode === "history" ? Boolean(hero && hero.available !== false) : Boolean(winner());
-  const heroIsCurrent = Boolean(hero && isActiveUsingRow(hero));
+  const actionHero = viewMode === "history" ? (hero && hero.available !== false ? hero : null) : liveHeroActionTarget();
+  const heroReady = Boolean(actionHero);
+  const heroIsCurrent = Boolean(actionHero && isActiveUsingRow(actionHero));
   $("retest-best").disabled = blocked || !heroReady;
   if (heroIsCurrent && heroReady) {
     $("switch-best").textContent = "✓ 已在使用";
@@ -2085,11 +2095,11 @@ if ($("select-filtered-btn")) {
     const targets = visEligible.length ? visEligible : vis;
     if (!targets.length) return;
     runBusy(async () => {
-      await call("set_selection", {
+      const ok = await call("set_selection", {
         profiles: activeProfileUids(),
         nodes: targets.map(r => ({uid: r.uid, name: r.name}))
       });
-      notify(`已仅勾选当前筛选出的 ${targets.length} 个节点`);
+      if (ok) notify(`已仅勾选当前筛选出的 ${targets.length} 个节点`);
     });
   };
 }
@@ -2098,16 +2108,16 @@ if ($("uncheck-dead-btn")) {
     if (busy || state.running || viewMode !== "live") return;
     const checked = selectedNodes();
     const aliveKept = checked.filter(r =>
-      !(r.probe_alive === false || ["无效", "失败", "超时", "不可用", "秒扫不可用", "初筛无效"].includes(r.state))
+      !(r.probe_alive === false || ["无效", "失败", "超时", "不可用", "秒扫不可用", "初筛无效", "下载未完成"].includes(r.state))
     );
     const removed = checked.length - aliveKept.length;
     if (removed <= 0 || !aliveKept.length) return;
     runBusy(async () => {
-      await call("set_selection", {
+      const ok = await call("set_selection", {
         profiles: activeProfileUids(),
         nodes: aliveKept.map(r => ({uid: r.uid, name: r.name}))
       });
-      notify(`已剔除 ${removed} 个不可用节点，剩余 ${aliveKept.length} 个待测节点`);
+      if (ok) notify(`已剔除 ${removed} 个不可用节点，剩余 ${aliveKept.length} 个待测节点`);
     });
   };
 }
@@ -2334,7 +2344,7 @@ function retestRow(row, trigger = $("retest-best")) {
   });
 }
 
-$("retest-best").onclick = () => retestRow(viewMode === "history" ? activeHeroRow() : winner(), $("retest-best"));
+$("retest-best").onclick = () => retestRow(viewMode === "history" ? activeHeroRow() : liveHeroActionTarget(), $("retest-best"));
 
 function findLiveOrHistoryRow(rowKey) {
   return viewMode === "history"
@@ -2394,7 +2404,7 @@ function confirmManual(trigger = $("manual")) {
 }
 
 $("switch-best").onclick = () => {
-  const best = viewMode === "history" ? activeHeroRow() : winner();
+  const best = viewMode === "history" ? activeHeroRow() : liveHeroActionTarget();
   if (!best) return;
   if (viewMode === "history") { historyActiveKey = key(best); renderHistoryRows(); }
   else { active = key(best); renderRows(); }
@@ -2743,6 +2753,11 @@ document.addEventListener("keydown", event => {
     if (k === "p" && event.shiftKey) {
       event.preventDefault();
       if (!busy && !state.running && viewMode === "live") $("probe-btn")?.click();
+      return;
+    }
+    if (k === "l" && event.shiftKey) {
+      event.preventDefault();
+      if (!busy && !state.running && viewMode === "live") $("funnel")?.click();
       return;
     }
     if (event.key === "." && !event.shiftKey) {

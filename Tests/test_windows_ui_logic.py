@@ -1228,8 +1228,21 @@ process.stdin.on('end', () => {
         self.assertIn("--ease-out", css)
         self.assertIn("scale(0.97)", css)
         self.assertIn(".is-probe-good", css)
+        # Verify balanced CSS braces and no stray closing brace or orphaned declarations
+        import re
+        stripped_css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+        depth = 0
+        for ch in stripped_css:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                self.assertGreaterEqual(depth, 0, "unexpected stray '}' in Windows/ui/styles.css")
+        self.assertEqual(depth, 0, "unclosed '{' in Windows/ui/styles.css")
         app_js = (ROOT / "Windows/ui/app.js").read_text(encoding="utf-8")
         self.assertIn("function compactProfileLabel(", app_js)
+        self.assertIn("function liveHeroActionTarget(", app_js)
+        self.assertIn("selectedProfileUids.has(r.uid)", app_js)
         self.assertIn('"0流量探活延迟"', app_js)
         rows = [
             {"uid": "p1", "profile": "SubA", "name": "SG-Dead", "region": "SG", "state": "不可用",

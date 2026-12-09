@@ -114,15 +114,12 @@ button{
   padding:5px 11px;
   font-size:12.5px;
   font-weight:500;
-  transition:background-color 140ms var(--ease-out),border-color 140ms var(--ease-out),color 140ms var(--ease-out),transform 110ms var(--ease-out);
-}
-button:active:not(:disabled){transform:scale(0.97)}
   line-height:1.25;
   white-space:nowrap;
-  transition:background-color 110ms ease-out,border-color 110ms ease-out,color 110ms ease-out;
+  transition:background-color 140ms var(--ease-out),border-color 140ms var(--ease-out),color 140ms var(--ease-out),transform 110ms var(--ease-out);
 }
 button:hover:not(:disabled){background:var(--control-hover);border-color:var(--text-muted)}
-button:active:not(:disabled){filter:brightness(.97)}
+button:active:not(:disabled){transform:scale(0.97);filter:brightness(.97)}
 button.quiet{background:transparent;border-color:transparent;color:var(--text-sec);padding:4px 8px}
 button.quiet:hover:not(:disabled){background:var(--control);border-color:var(--border-subtle);color:var(--text)}
 button.primary{
@@ -811,5 +808,6 @@ tr.is-rank-1 .hist-rank-text{color:var(--accent)}
 /* Reduced Motion */
 @media (prefers-reduced-motion:reduce){
   *{transition:none !important;animation:none !important}
+  button:active:not(:disabled){transform:none !important}
 }
 
