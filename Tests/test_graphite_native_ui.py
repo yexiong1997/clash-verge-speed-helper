@@ -558,6 +558,17 @@ extension MultiAppDelegate {
             sizePopup.selectItem(at: prevSizeIdx); rows = prevRows; nodeSelection = prevSel; updateControls()
             check("trafficEstimate flags >=500 MiB selections in amber with funnel suggestion", warnsHighTraffic)
         }
+        let savedRegSolo = registry; let savedSelSolo = selected; let savedPreviewSolo = selectionPreview; let savedRowsSolo = rows
+        registry = [dupA, dupB, uniq]; selected = Set([dupA.id, dupB.id, uniq.id])
+        soloOrRestoreProfile(at: 1)
+        let soloedOne = (selected == [dupB.id])
+        cancelLaunchChecks(); busy = false
+        soloOrRestoreProfile(at: 1)
+        let restoredAll = (selected.count == 3)
+        cancelLaunchChecks(); busy = false
+        registry = savedRegSolo; selected = savedSelSolo; selectionPreview = savedPreviewSolo; rows = savedRowsSolo
+        reloadVisibleRows(); updateControls()
+        check("soloOrRestoreProfile toggles single-subscription solo and restores all", soloedOne && restoredAll)
         check("healthStatusPill supports native accessibilityPerformPress",
               healthStatusPill.accessibilityPerformPress())
         updateTrayMenu()

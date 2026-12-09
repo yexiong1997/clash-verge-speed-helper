@@ -457,6 +457,18 @@ function profileSelection(uid, selected) {
   return updateSelection([...profiles], nodes);
 }
 
+function soloOrRestoreProfile(uid) {
+  const compat = state.profiles.filter(p => p.compatible !== false);
+  const currentlySelected = compat.filter(p => p.selected);
+  if (currentlySelected.length === 1 && currentlySelected[0].uid === uid && compat.length > 1) {
+    const allUids = compat.map(p => p.uid);
+    const nodes = new Set(state.rows.filter(r => allUids.includes(r.uid)).map(key));
+    return updateSelection(allUids, nodes);
+  }
+  const nodes = new Set(state.rows.filter(r => r.uid === uid).map(key));
+  return updateSelection([uid], nodes);
+}
+
 function renderProfiles() {
   const host = $("profiles");
   const sig = JSON.stringify([state.running, state.profiles.map(p => [p.uid, p.name, p.selected, p.current, p.compatible !== false, p.node_count || 0])]);
@@ -465,6 +477,7 @@ function renderProfiles() {
     host.replaceChildren();
     const nameCounts = {};
     for (const p of state.profiles) nameCounts[p.name] = (nameCounts[p.name] || 0) + 1;
+    const compatCount = state.profiles.filter(p => p.compatible !== false).length;
     for (const p of state.profiles) {
       const compatible = p.compatible !== false;
       const button = document.createElement("button");
@@ -476,9 +489,10 @@ function renderProfiles() {
       if (compatible && p.node_count > 0) metaParts.push(`${p.node_count} 节点`);
       if (button.setAttribute && metaParts.length) button.setAttribute("data-meta", metaParts.join(" · "));
       button.setAttribute("aria-pressed", String(p.selected));
-      button.title = compatible ? p.uid : `${p.uid}（包含不支持的 proxy-providers 或无内联节点）`;
+      const soloHint = compatible && compatCount > 1 ? " · Alt+点击独选此订阅" : "";
+      button.title = compatible ? `${p.uid}${soloHint}` : `${p.uid}（包含不支持的 proxy-providers 或无内联节点）`;
       button.disabled = state.running || !compatible;
-      button.onclick = () => profileSelection(p.uid, !p.selected);
+      button.onclick = event => (event && event.altKey ? soloOrRestoreProfile(p.uid) : profileSelection(p.uid, !p.selected));
       host.append(button);
     }
     if (!state.profiles.length) {

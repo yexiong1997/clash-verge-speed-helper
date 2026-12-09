@@ -4868,14 +4868,56 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         disarm("订阅选择已变化，定时已停止。"); disarmPatrol("订阅选择已变化，智能巡检已停止。")
         updateControls(); if !selected.isEmpty { loadNodePreview() }
     }
-    @objc private func toggleProfilePill(_ sender: NSButton) {
-        guard !busy, registry.indices.contains(sender.tag) else { return }
-        let id = registry[sender.tag].id
-        if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
+    private func applyProfileSelectionSet(_ newSelected: Set<Data>, statusMessage: String? = nil) {
+        selected = newSelected
         pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false; nodeSelection = nil; selectionPreview = nil
         rows = []; visibleRows = []; resultTable.deselectAll(nil); resultTable.reloadData(); invalidateGroups()
         disarm("订阅选择已变化，定时已停止。"); disarmPatrol("订阅选择已变化，智能巡检已停止。")
+        if let msg = statusMessage { status.stringValue = msg }
         updateControls(); if !selected.isEmpty { loadNodePreview() }
+    }
+    private func soloOrRestoreProfile(at index: Int) {
+        guard !busy, registry.indices.contains(index) else { return }
+        let option = registry[index]
+        if selected == [option.id] && registry.count > 1 {
+            applyProfileSelectionSet(Set(registry.map(\.id)), statusMessage: "已恢复全选全部 \(registry.count) 个订阅。")
+        } else {
+            let shortSub = compactProfileName(forProfileID: option.id, fallbackName: option.name)
+            applyProfileSelectionSet([option.id], statusMessage: "已独选订阅：\(shortSub)（再次 ⌥ 点击恢复全选）。")
+        }
+    }
+    @objc private func soloProfileMenuAction(_ sender: NSMenuItem) {
+        soloOrRestoreProfile(at: sender.tag)
+    }
+    @objc private func copyProfileUIDMenuAction(_ sender: NSMenuItem) {
+        guard registry.indices.contains(sender.tag) else { return }
+        let opt = registry[sender.tag]
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(opt.uid, forType: .string)
+        status.stringValue = "已复制订阅 UID：\(opt.uid)"
+    }
+    private func makeProfilePillMenu(index: Int) -> NSMenu {
+        let menu = NSMenu(title: "订阅操作")
+        menu.autoenablesItems = false
+        let soloItem = NSMenuItem(title: "独选此订阅（⌥ 点击）", action: #selector(soloProfileMenuAction(_:)), keyEquivalent: "")
+        soloItem.target = self; soloItem.tag = index; soloItem.isEnabled = !busy
+        let allItem = NSMenuItem(title: "勾选全部订阅", action: #selector(selectAllProfiles(_:)), keyEquivalent: "")
+        allItem.target = self; allItem.isEnabled = !busy && selected.count < registry.count
+        let copyItem = NSMenuItem(title: "复制订阅 UID", action: #selector(copyProfileUIDMenuAction(_:)), keyEquivalent: "")
+        copyItem.target = self; copyItem.tag = index
+        menu.addItem(soloItem); menu.addItem(allItem); menu.addItem(NSMenuItem.separator()); menu.addItem(copyItem)
+        return menu
+    }
+    @objc private func toggleProfilePill(_ sender: NSButton) {
+        guard !busy, registry.indices.contains(sender.tag) else { return }
+        if NSEvent.modifierFlags.contains(.option) {
+            soloOrRestoreProfile(at: sender.tag)
+            return
+        }
+        let id = registry[sender.tag].id
+        var next = selected
+        if next.contains(id) { next.remove(id) } else { next.insert(id) }
+        applyProfileSelectionSet(next)
     }
     private func rebuildSubscriptionPills() {
         if registry.isEmpty {
@@ -4904,7 +4946,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         func pillTooltip(_ option: ProfileOption) -> String {
             let suffix = option.isCurrent ? "（当前订阅）" : ""
             let countNote = loadedCounts[option.id].map { " · \($0) 节点" } ?? ""
-            return "\(option.name) [\(option.uid)]\(countNote)\(suffix)"
+            let soloHint = targetOptions.count > 1 ? "\n点击勾选/取消 · ⌥点击独选此订阅 · 右键更多操作" : ""
+            return "\(option.name) [\(option.uid)]\(countNote)\(suffix)\(soloHint)"
         }
         let targetKeys = targetOptions.map { ($0.id, $0.name, $0.isCurrent) }
         let canReuse = targetKeys.count == renderedPillKeys.count &&
@@ -4925,6 +4968,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 if pill.isEnabled != enabled { pill.isEnabled = enabled }
                 if pill.tag != idx { pill.tag = idx }
                 pill.toolTip = pillTooltip(option)
+                pill.menu = makeProfilePillMenu(index: idx)
             }
             return
         }
@@ -4945,6 +4989,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             pill.leadingDotColor = option.isCurrent ? MultiPalette.success : (isChecked ? MultiPalette.accent : MultiPalette.faint)
             pill.tag = idx
             pill.toolTip = pillTooltip(option)
+            pill.menu = makeProfilePillMenu(index: idx)
             pill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             pill.widthAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
             pill.widthAnchor.constraint(greaterThanOrEqualToConstant: 70).isActive = true
