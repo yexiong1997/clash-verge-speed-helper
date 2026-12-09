@@ -47,7 +47,7 @@ SCENARIOS = ('startup', 'same', 'other', 'stop', 'scheduled-stale', 'during-stal
              'result-ranked', 'no-group-start', 'multiple-groups', 'mixed-groups', 'global-only', 'old-scores',
              'quick-stop-valid', 'quick-stop-stale', 'quick-load-stop', 'scheduled-decision-disarm',
              'scheduled-quick-stop', 'scheduled-quick-close',
-             'history-archive-and-leaderboard', 'patrol-rotation-and-quota', 'health-penalty-probe')
+             'history-archive-and-leaderboard', 'patrol-rotation-and-quota', 'health-penalty-probe', 'patrol-autopilot-and-failover')
 
 QUICK_STOP_CASES = ('quick-stop-valid', 'quick-stop-stale', 'quick-load-stop',
                     'scheduled-quick-stop', 'scheduled-quick-close')
@@ -557,6 +557,46 @@ private extension MultiAppDelegate {
             }
             return finish()
         }
+        if scenario == "patrol-autopilot-and-failover" {
+            let nowTs = Date().timeIntervalSince1970
+            func seed(_ node: String, _ score: Double) {
+                for i in 0..<4 {
+                    telemetryStore.recordSample(TelemetrySampleRecord(
+                        timestamp: nowTs - Double(i + 1) * 1800,
+                        profileUID: "a", profileName: "Synthetic-A", nodeName: node, nodeType: "vless",
+                        source: .manual, requestedBytes: 20 * 1_048_576, streams: 4,
+                        downloadComplete: true, downloadBytesPerSecond: 15_000_000,
+                        latencyMilliseconds: 35, jitterMilliseconds: 2,
+                        headAttempts: 6, headSuccesses: 6, compositeScore: score, isPeakHour: false
+                    ))
+                }
+            }
+            seed("A01", 93.0); seed("A03", 86.0); seed("A02", 78.0)
+            patrolAutoSwitch.state = .on
+            guard click(patrolButton, #selector(togglePatrol(_:))),
+                  wait(15, { !self.busy && self.patrolSchedule.isArmed }) else {
+                return fail("autopilot-arm")
+            }
+            // 1) Patrol optimization switch: A01 leads A02 by +15pt -> switches to A01 and stays armed
+            evaluatePatrolAutoSwitchAfterTick()
+            guard wait(25, { idle() && !self.groupRefreshInFlight && self.selectedGroupCapture()?.now == "A01" }),
+                  patrolSchedule.isArmed, lastAutopilotSwitchAt != nil else {
+                return fail("autopilot-patrol-switch")
+            }
+            // 2) Active health probe 2-strike failure on A01 -> pre-probes A03 (healthy) and auto-fails over to A03
+            guard mark("probe-fail-A01") else { return fail("autopilot-mark") }
+            tickPassiveHealthProbe()
+            guard wait(15, { !self.healthProbeInFlight && self.telemetryStore.healthEventCount() == 1 }),
+                  selectedGroupCapture()?.now == "A01" else {
+                return fail("autopilot-first-strike-no-switch")
+            }
+            tickPassiveHealthProbe()
+            guard wait(25, { !self.healthProbeInFlight && !self.failoverInFlight && idle() && !self.groupRefreshInFlight && self.selectedGroupCapture()?.now == "A03" }),
+                  patrolSchedule.isArmed, lastFailoverSwitchAt != nil else {
+                return fail("autopilot-second-strike-failover")
+            }
+            return finish()
+        }
         if scenario == "manual-group-stale" || scenario == "manual-now-stale" {
             let changed = scenario == "manual-group-stale" ? "group-stale" : "now-stale"
             guard mark(changed), highlight(MultiIdentity(profile: uidA, node: "A03")),
@@ -606,7 +646,7 @@ private extension MultiAppDelegate {
                 tableView(resultTable, didClick: scoreCol)
                 guard sortColumnIdentifier == "score", sortColumnAscending == true else { return fail("funnel-pre-sort") }
             }
-            guard click(funnelButton, #selector(startFunnelTest(_:))), parallelBox.stringValue == "10", modePopup.indexOfSelectedItem == 0,
+            guard click(funnelButton, #selector(startFunnelTest(_:))), parallelBox.stringValue == "6", modePopup.indexOfSelectedItem == 0,
                   sizeValues[sizePopup.indexOfSelectedItem] == 1 * 1_048_576, funnelStage == 1, !schedule.isArmed else { return fail("funnel-preset") }
         } else {
             if scenario == "result-ranked", let scoreCol = resultTable.tableColumns.first(where: { $0.identifier.rawValue == "score" }) {
@@ -674,7 +714,7 @@ private extension MultiAppDelegate {
             return finish()
         }
         guard wait(35, { self.runner != nil && started() }) else { return fail("worker-start") }
-        guard currentBatch?.parallel == (scenario == "load-run" ? 2 : 10) else { return fail("batch-parallel") }
+        guard currentBatch?.parallel == (scenario == "load-run" ? 2 : (funnelScenario ? 6 : 10)) else { return fail("batch-parallel") }
         if scenario == "during-stale" { guard stale() else { return fail("fixture-open") } }
         if scenario == "stop" || scenario == "close-busy" || scenario == "funnel-abort-resets-stage" {
             if scenario == "close-busy" {
@@ -691,7 +731,8 @@ private extension MultiAppDelegate {
             guard activeToken == token, runner != nil, schedule.isArmed else { return fail("schedule-overlap") }
         }
         if scenario == "delayed" { guard wait(40, { !noPut() }), applying else { return fail("delayed-put-not-observed") }; stop(nil) }
-        guard wait(funnelScenario ? 45 : 30, { idle() }), Fixture.peak >= 2 && Fixture.peak <= 10 else { return fail("finish-or-peak") }
+        guard wait(funnelScenario ? 45 : 30, { idle() }),
+              (funnelScenario && scenario != "funnel-allfailed") ? (Fixture.peak == 1) : (Fixture.peak >= 2 && Fixture.peak <= 10) else { return fail("finish-or-peak") }
         switch scenario {
         case "select-exact":
             let expected = Set([MultiIdentity(profile: uidA, node: "Shared"), MultiIdentity(profile: uidA, node: "\u{00E9}"), MultiIdentity(profile: uidB, node: "e\u{0301}")])
@@ -702,17 +743,17 @@ private extension MultiAppDelegate {
         case "funnel-run":
             guard wait(10, { !self.groupRefreshInFlight }) else { return fail("funnel-run-refresh") }
             let stage2Rows = rows.filter { $0.measurement?.expectedBytes == 20_971_520 }
-            let expectedPromoted = Set(["A01", "A02", "A03", "A04", "A05", "A06", "A07", "A08", "A09", "A10"])
+            let expectedPromoted = Set(["A01", "A02", "A03", "A04", "A05", "A06"])
             guard rows.count == 14, nodeSelection?.count == 14,
                   sortColumnIdentifier == nil,
-                  parallelBox.stringValue == "2", modePopup.indexOfSelectedItem == 1,
+                  parallelBox.stringValue == "1", modePopup.indexOfSelectedItem == 1,
                   sizeValues[sizePopup.indexOfSelectedItem] == 20 * 1_048_576,
-                  funnelStage == 0, funnelPromotedSelection == nil, Fixture.peak <= 2,
-                  stage2Rows.count == 10,
+                  funnelStage == 0, funnelPromotedSelection == nil, Fixture.peak == 1,
+                  stage2Rows.count == 6,
                   Set(stage2Rows.map(\.nodeName)) == expectedPromoted,
                   rows[0].nodeName == "A03", rows[1].nodeName == "A04", rows[2].nodeName == "A05",
-                  Array(rows[10...12].map(\.nodeName)) == ["B02", "A11", "B01"],
-                  rows[10...12].allSatisfy({ $0.measurement == nil && $0.stage1Score != nil && $0.state.hasPrefix("初筛 ") }),
+                  Array(rows[6...12].map(\.nodeName)) == ["A07", "A08", "A09", "A10", "B02", "A11", "B01"],
+                  rows[6...12].allSatisfy({ $0.measurement == nil && $0.stage1Score != nil && $0.state.hasPrefix("初筛 ") }),
                   rows[13].nodeName == "A12" && rows[13].measurement == nil && rows[13].state == "初筛无效",
                   visibleRows.map({ rows[$0].identity }) == rows.map(\.identity),
                   click(filterAllButton, #selector(statusFilterChanged(_:))),
@@ -724,15 +765,15 @@ private extension MultiAppDelegate {
             let stage2Rows = rows.filter { $0.measurement?.expectedBytes == 20_971_520 }
             guard rows.count == 14, nodeSelection?.count == 14,
                   sortColumnIdentifier == nil,
-                  funnelStage == 0, funnelPromotedSelection == nil, Fixture.peak <= 2,
-                  stage2Rows.count == 10, Set(stage2Rows.map(\.nodeName)).isSuperset(of: Set(["A01", "A03", "A05"])),
+                  funnelStage == 0, funnelPromotedSelection == nil, Fixture.peak == 1,
+                  stage2Rows.count == 6, Set(stage2Rows.map(\.nodeName)).isSuperset(of: Set(["A01", "A03", "A05"])),
                   rows.first?.nodeName == "A01",
                   visibleRows.map({ rows[$0].identity }) == rows.map(\.identity), noPut(),
                   status.stringValue.contains("不在所选策略组"), !schedule.isArmed else { return fail("funnel-subset-group") }
         case "funnel-allfailed":
             guard rows.count == 14, nodeSelection?.count == 14,
                   sortColumnIdentifier == nil,
-                  parallelBox.stringValue == "10", funnelStage == 0, funnelPromotedSelection == nil,
+                  parallelBox.stringValue == "6", funnelStage == 0, funnelPromotedSelection == nil,
                   rows.allSatisfy({ $0.eligibleScore == nil }),
                   status.stringValue.contains("没有合格节点可晋级二阶段 20MiB 加压"),
                   noPut(), settleDisarmed() else { return fail("funnel-allfailed") }
@@ -740,8 +781,8 @@ private extension MultiAppDelegate {
             let stage2Rows = rows.filter { $0.measurement?.expectedBytes == 20_971_520 }
             guard rows.count == 14, nodeSelection?.count == 14,
                   sortColumnIdentifier == nil,
-                  funnelStage == 0, funnelPromotedSelection == nil, Fixture.peak <= 2,
-                  stage2Rows.count == 10, Set(stage2Rows.map(\.nodeName)).isSuperset(of: Set(["B01", "B02"])),
+                  funnelStage == 0, funnelPromotedSelection == nil, Fixture.peak == 1,
+                  stage2Rows.count == 6, Set(stage2Rows.map(\.nodeName)).isSuperset(of: Set(["B01", "B02"])),
                   rows.first?.nodeName == "B01",
                   visibleRows.map({ rows[$0].identity }) == rows.map(\.identity),
                   pendingWinner != nil, noPut(), !schedule.isArmed,
@@ -1059,7 +1100,7 @@ class ControllerHandler(BaseHTTPRequestHandler):
             self.reply(200, other)
         elif self.path == '/proxies/GLOBAL' and case.name == 'global-only':
             self.reply(200, global_group)
-        elif case.name == 'health-penalty-probe' and self.path.startswith('/proxies/') and '/delay?' in self.path:
+        elif case.name in ('health-penalty-probe', 'patrol-autopilot-and-failover') and self.path.startswith('/proxies/') and '/delay?' in self.path:
             if state == 'probe-drop':
                 self.close_connection = True
                 try:
@@ -1069,6 +1110,11 @@ class ControllerHandler(BaseHTTPRequestHandler):
                 self.connection.close()
             elif state == 'probe-502':
                 self.reply(502)
+            elif state == 'probe-fail-A01':
+                if '/A01/delay' in self.path:
+                    self.reply(504)
+                else:
+                    self.reply(200, {'delay': 42})
             elif state == 'probe-ok':
                 self.reply(200, {'delay': 42})
             else:
@@ -1092,11 +1138,19 @@ class ControllerHandler(BaseHTTPRequestHandler):
         with case.lock:
             case.events.append(('PUT', self.path, body))
             with case.controller_log.open('a', encoding='ascii') as f: f.write('PUT\n')
-            if self.path != '/proxies/' + GROUP or body != {'name': winner}:
-                case.errors.append('unexpected mock PUT')
-                self.reply(400); return
-            case.current = winner
-            case.marker.write_text('synthetic PUT\n', encoding='ascii')
+            if case.name == 'patrol-autopilot-and-failover':
+                expected_name = 'A01' if case.current == 'A02' else 'A03'
+                if self.path != '/proxies/' + GROUP or body != {'name': expected_name}:
+                    case.errors.append(f'unexpected autopilot PUT: {body}')
+                    self.reply(400); return
+                case.current = expected_name
+                case.marker.write_text('synthetic PUT\n', encoding='ascii')
+            else:
+                if self.path != '/proxies/' + GROUP or body != {'name': winner}:
+                    case.errors.append('unexpected mock PUT')
+                    self.reply(400); return
+                case.current = winner
+                case.marker.write_text('synthetic PUT\n', encoding='ascii')
         if case.name in ('uncertain', 'manual-unknown'):
             self.close_connection = True
             try: self.connection.shutdown(socket.SHUT_RDWR)
@@ -1197,15 +1251,16 @@ def check_events(case, worker_events, scenario):
                  'manual-same', 'manual-unchecked', 'manual-other', 'manual-unknown',
                  'result-ranked', 'multiple-groups', 'mixed-groups', 'manual-unicode',
                  'funnel-run', 'funnel-cross-profile')
-    require(len(puts) == (1 if scenario in put_cases else 0), 'unexpected mock PUT count in ' + scenario)
+    expected_puts = 2 if scenario == 'patrol-autopilot-and-failover' else (1 if scenario in put_cases else 0)
+    require(len(puts) == expected_puts, 'unexpected mock PUT count in ' + scenario)
     confirmed = ('same', 'other', 'only-other', 'partial-failure', 'manual-same',
                  'manual-unchecked', 'manual-other', 'result-ranked', 'multiple-groups', 'mixed-groups', 'manual-unicode',
-                 'funnel-run', 'funnel-cross-profile')
+                 'funnel-run', 'funnel-cross-profile', 'patrol-autopilot-and-failover')
     if scenario in confirmed:
-        i = puts[0]
-        require(any(e[:2] == ('GET', '/proxies/' + GROUP) for e in case.events[:i]) and
-                any(e[:2] == ('GET', '/proxies/' + GROUP) for e in case.events[i+1:]),
-                'mock PUT lacked preceding verification or readback in ' + scenario)
+        for i in puts:
+            require(any(e[:2] == ('GET', '/proxies/' + GROUP) for e in case.events[:i]) and
+                    any(e[:2] == ('GET', '/proxies/' + GROUP) for e in case.events[i+1:]),
+                    'mock PUT lacked preceding verification or readback in ' + scenario)
     if scenario == 'preput-stale':
         require(case.group_gets >= 1, 'mock did not reach pre-PUT guard')
     if scenario in ('group-stale', 'now-stale', 'manual-group-stale', 'manual-now-stale'):
@@ -1235,13 +1290,13 @@ def check_events(case, worker_events, scenario):
         ha, hb = (hashlib.sha256(fixture_yaml(n)).hexdigest() for n in (SELECT_A, SELECT_B))
         wanted_jobs = [(ha, 'Shared'.encode().hex()), (ha, 'é'.encode().hex()), (hb, 'e\u0301'.encode().hex())]
         require(sorted(jobs) == sorted(wanted_jobs), 'byte-exact selected job identities differ')
-    require(peak <= (2 if scenario == 'load-run' else 10), 'worker concurrency exceeded limit')
-    require(peak_20m <= 2, '20MiB worker concurrency exceeded limit')
+    require(peak <= (2 if scenario == 'load-run' else (6 if scenario.startswith('funnel-') else 10)), 'worker concurrency exceeded limit')
+    require(peak_20m <= (1 if scenario.startswith('funnel-') else 2), '20MiB worker concurrency exceeded limit')
     require(not active, 'synthetic worker did not exit in ' + scenario)
     no_workers = ('startup', 'no-group-start', 'scheduled-stale', 'group-stale', 'now-stale', 'select-preview',
                   'select-stale', 'select-invalid', 'zero-selection', 'manual-same', 'manual-unchecked',
                   'manual-other', 'manual-revoked', 'manual-unknown', 'manual-group-stale', 'manual-now-stale',
-                  'multiple-groups', 'mixed-groups', 'global-only', 'manual-unicode', *NO_WORKER_REGRESSIONS)
+                  'multiple-groups', 'mixed-groups', 'global-only', 'manual-unicode', 'patrol-autopilot-and-failover', *NO_WORKER_REGRESSIONS)
     if scenario in no_workers:
         require(starts == 0, 'unexpected worker before valid preflight')
     elif scenario in ('stop', 'close-busy', 'during-stale', 'funnel-abort-resets-stage'):
@@ -1249,7 +1304,7 @@ def check_events(case, worker_events, scenario):
         if scenario == 'funnel-abort-resets-stage':
             require(all(s == 1048576 for s in sizes), 'aborted funnel launched stage 2')
     elif scenario in ('funnel-run', 'funnel-subset-group', 'funnel-cross-profile'):
-        require(starts == 24 and sizes == [1048576] * 14 + [20971520] * 10 and peak >= 2, 'funnel 2-stage counts mismatch in ' + scenario)
+        require(starts == 20 and sizes == [1048576] * 14 + [20971520] * 6 and peak >= 2 and peak_20m == 1, 'funnel 2-stage counts mismatch in ' + scenario)
     elif scenario == 'funnel-allfailed':
         require(starts == 14 and sizes == [1048576] * 14 and peak >= 2, 'funnel allfailed ran unexpected stage 2')
     elif scenario == 'history-archive-and-leaderboard':

@@ -1338,24 +1338,28 @@ function buildPatrolMeta() {
   const patrol = state.patrol || {};
   const quotaBytes = Number(patrol.quota_bytes || $("patrol-quota")?.value || 80 * 1048576);
   const quotaMib = Math.max(1, Math.round(quotaBytes / 1048576));
-  const usedMib = Math.ceil((patrol.used_bytes || 0) / 1048576);
+  const usedMib = Math.ceil((patrol.used_bytes_today ?? patrol.used_bytes ?? 0) / 1048576);
   const intervalMin = Number(patrol.interval_minutes || (quotaBytes >= 150 * 1048576 ? 30 : 60));
   const defaultBatch = quotaBytes >= 300 * 1048576 ? 8 : (quotaBytes >= 150 * 1048576 ? 6 : (quotaBytes >= 80 * 1048576 ? 5 : 4));
   const batchCap = Number(patrol.max_per_tick || defaultBatch);
   const nightCap = Math.max(2, Math.floor(batchCap / 2));
   const peakReserveMib = Math.max(1, Math.floor(quotaMib / 4));
+  const autoSwitch = Boolean($("patrol-auto") ? $("patrol-auto").checked : patrol.auto_switch);
   const stateLine = $("patrol-note")?.textContent || (patrol.armed ? "巡检已启用" : "巡检未启用");
-  return {quotaBytes, quotaMib, usedMib, intervalMin, batchCap, nightCap, peakReserveMib, stateLine};
+  return {quotaBytes, quotaMib, usedMib, intervalMin, batchCap, nightCap, peakReserveMib, autoSwitch, stateLine};
 }
 
 function buildPatrolToolTip() {
   const m = buildPatrolMeta();
+  const autoLine = m.autoSwitch
+    ? "• 已开启「自动切优」：长效分领先 ≥5 分且满 15 分钟冷却自动切优，当前节点连续 2 次探测异常先验活候选再秒切自愈。"
+    : "• 只测速不改动节点勾选，也不会自动切换代理节点；勾选「自动切优」可启用防抖切优与断线秒切自愈；支持托盘后台运行。";
   return [
-    "智能巡检（后台低干扰积累长效评分）",
+    "智能巡检（后台低干扰积累长效评分与托管切优）",
     "• 按配额自动配速：每 " + m.intervalMin + " 分钟以 2 并发抽测最多 " + m.batchCap + " 节点（深夜 01:00–07:00 减半至 " + m.nightCap + " 节点，每节点 1 MiB / 2 流），结果归档至「长效优选榜」。",
     "• 智能轮换挑点：健康扣分旗舰 5 分钟快复核 + 合格守擂 90 分钟轮换（晚高峰 45 分钟且首轮直测）+ 多订阅轮询冷启动与潜力节点快速毕业。",
     "• 死节点退避与晚高峰保护：连续失败节点严格退避 2~24 小时不重复探测（失败仅计 ≤256 KiB）；20:00 前预留 25%（约 " + m.peakReserveMib + " MiB）供晚高峰及夜间采样。",
-    "• 只测速不改动节点勾选，也不会自动切换代理节点；支持托盘后台运行。",
+    autoLine,
     "当前状态：" + m.stateLine + "（今日 " + m.usedMib + "/" + m.quotaMib + " MiB）"
   ].join("\n");
 }
@@ -1371,7 +1375,7 @@ function renderPatrolPopoverContent() {
       "全天均衡配速：按日配额自动控速（深夜 01:00–07:00 减半至 " + m.nightCap + " 节点），20:00 前预留 25% 给晚高峰采样，避免通宵或午前耗尽预算。",
       "守擂轮换与冷启动：健康扣分旗舰 5 分钟快复核；合格主力 90 分钟轮换（晚高峰 45 分钟）；多订阅交错探索并优先助推 1–2 样本潜力节点达标。",
       "死节点严格退避：连续失败节点自动跳过 2~24 小时指数退避窗口，失败探针仅计低额防空转成本（≤256 KiB）。",
-      "低干扰且安全：仅 2 并发 1 MiB 轻量采样，绝不改勾选、不会自动切换节点，支持托盘后台运行。"
+      "可选托管切优与断线秒切：勾选「自动切优」后，仅当新节点 24h+7d 综合分领先 ≥5 分且满 15 分钟冷却才自动切优（当前节点退化则直通）；60 秒活跃探测连败 2 次先验活备选再秒切自愈。"
     ];
     list.replaceChildren();
     for (const line of bullets) {
@@ -1439,6 +1443,15 @@ function renderPatrolAndHealth() {
     toggleBtn.disabled = state.running || busy;
   }
   if (quotaSelect) quotaSelect.disabled = state.running || busy || Boolean(patrol.armed);
+  const autoBox = $("patrol-auto");
+  if (autoBox) {
+    autoBox.disabled = state.running || busy || Boolean(state.outcome_unknown);
+    if (patrol.armed && typeof patrol.auto_switch === "boolean") {
+      autoBox.checked = patrol.auto_switch;
+    } else if (state.outcome_unknown) {
+      autoBox.checked = false;
+    }
+  }
   if (patrolNote) {
     if (patrol.armed && patrol.remaining != null) {
       const m = Math.floor(patrol.remaining / 60), s = String(patrol.remaining % 60).padStart(2, "0");
@@ -1777,9 +1790,31 @@ if ($("patrol-toggle")) {
   $("patrol-toggle").onclick = () => {
     const armed = Boolean(state.patrol?.armed);
     const quota = Number($("patrol-quota")?.value || 80 * 1048576);
+    const autoSwitch = Boolean(!state.outcome_unknown && $("patrol-auto")?.checked);
+    const payload = autoSwitch
+      ? {enabled: !armed, quota_bytes: quota, auto_switch: true, group: $("group")?.value || ""}
+      : {enabled: !armed, quota_bytes: quota};
     return runBusy(async () => {
-      await call("set_patrol", {enabled: !armed, quota_bytes: quota});
+      await call("set_patrol", payload);
     });
+  };
+}
+if ($("patrol-auto")) {
+  $("patrol-auto").onchange = () => {
+    const checked = Boolean(!state.outcome_unknown && $("patrol-auto").checked);
+    if (state.patrol?.armed) {
+      const quota = Number($("patrol-quota")?.value || 80 * 1048576);
+      runBusy(async () => {
+        await call("set_patrol", {
+          enabled: true,
+          quota_bytes: quota,
+          auto_switch: checked,
+          group: checked ? ($("group")?.value || "") : ""
+        });
+      });
+    } else {
+      renderPatrolAndHealth();
+    }
   };
 }
 if ($("patrol-quota")) {
@@ -1934,7 +1969,7 @@ $("funnel").onclick = () => {
   const count = usingHist ? histResolvable.length : selectedNodes().length;
   if (!count) { notify("请先选择要测速的节点", true); return; }
   if (!ensureAutoSwitchGroupReady()) return;
-  const top = 10, estimate = count + Math.min(count, top) * 20;
+  const top = 6, estimate = count + Math.min(count, top) * 20;
   const locked = Boolean(state.outcome_unknown);
   const auto = locked ? false : $("auto").checked;
   const group = (!locked && auto) ? $("group").value : "";
@@ -1947,7 +1982,7 @@ $("funnel").onclick = () => {
   };
   openConfirm({
     title: "确认智能两段优选",
-    message: "先以每节点 1 MiB 初筛，再对综合分前 " + top + " 名以 20 MiB 复测。预计最多约 " + estimate + " MiB（不是流量上限）。自动切换" + (auto ? "已开启" : "未开启") + (auto && group ? ("，目标策略组“" + group + "”") : "") + "。",
+    message: "先以 6 并发、每节点 1 MiB 初筛，再对综合分前 " + top + " 名以 1 并发独占带宽、20 MiB 精确复测。预计最多约 " + estimate + " MiB（不是流量上限）。自动切换" + (auto ? "已开启" : "未开启") + (auto && group ? ("，目标策略组“" + group + "”") : "") + "。",
     trigger: $("funnel"),
     validate: () => Boolean(state.outcome_unknown) === snap.outcomeUnknown &&
       optionsSignature() === snap.optionsSig &&

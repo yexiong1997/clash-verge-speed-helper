@@ -6,6 +6,7 @@ from pathlib import Path
 import csv
 import inspect
 import io
+import math
 import threading
 import time
 import win32clipboard
@@ -133,8 +134,13 @@ class Desktop:
         self.scheduled_options = None
         self.patrol_schedule = TestSchedule()
         self.patrol_quota_bytes = self.preferences["patrol_quota"]
+        self.patrol_auto_switch = False
+        self.patrol_target_group = ""
         self.patrol_snapshots = None
         self.patrol_last_summary = ""
+        self._last_autopilot_switch_at = None
+        self._last_failover_switch_at = None
+        self._failover_inflight = False
         self.cached_patrol_bytes_today = self.telemetry_store.patrol_bytes_used_today()
         self.cached_patrol_quota_day = date.today()
         self.active_run_kind = "normal"
@@ -321,6 +327,8 @@ class Desktop:
                         "max_per_tick": _PATROL_BATCH_BY_QUOTA.get(self.patrol_quota_bytes, 5),
                         "remaining": patrol_remaining,
                         "active": patrol_active,
+                        "auto_switch": self.patrol_auto_switch,
+                        "group": self.patrol_target_group,
                         "quota_bytes": self.patrol_quota_bytes,
                         "used_bytes_today": self.cached_patrol_bytes_today,
                         "summary": self.patrol_last_summary,
@@ -1084,6 +1092,10 @@ class Desktop:
         with self.lock:
             self.registry = fresh_registry
             self.snapshots[target_uid] = fresh_snapshot
+            if self.patrol_schedule.minutes is not None:
+                self.patrol_snapshots = dict(self.snapshots)
+                if resolved_group:
+                    self.patrol_target_group = resolved_group
             if tun_enabled is not None:
                 self.tun_enabled = tun_enabled
             self.capture = (fresh_registry, fresh_snapshot, fresh_settings, fresh_identity, fresh_groups)
@@ -1357,7 +1369,7 @@ class Desktop:
             top_count = value["top_count"]
             if type(top_count) is not int or not 1 <= top_count <= 10:
                 raise ValueError("晋级数须为 1 至 10")
-            options.update(parallel=10, download_bytes=1_048_576, mode="fast",
+            options.update(parallel=6, download_bytes=1_048_576, mode="fast",
                            funnel_top=top_count)
             if self.registry and self.executable.is_file() and not self.running:
                 try:
@@ -1547,7 +1559,7 @@ class Desktop:
                     self.status = f"初筛完成，{len(promoted)} 个节点进行 20 MiB 加压复测"
                     self.funnel_stage = 2
                     current_source[0] = "funnel_s2"
-                    runner = MultiBatchRunner(self.executable, jobs, 2,
+                    runner = MultiBatchRunner(self.executable, jobs, 1,
                              prelaunch=lambda _job: self._prelaunch(generation, snapshots.values()))
                     self.runner = runner
                     expected_results = {(job.uid, job.name) for job in runner.jobs}
@@ -1563,6 +1575,7 @@ class Desktop:
                 revalidate(self.registry, snapshots.values())
             flush_telemetry()
             if run_kind == "patrol":
+                should_eval_autopilot = False
                 with self.lock:
                     self.cached_patrol_bytes_today = self.telemetry_store.patrol_bytes_used_today()
                     used_mib = int((self.cached_patrol_bytes_today + 1_048_575) // 1_048_576) if self.cached_patrol_bytes_today else 0
@@ -1570,7 +1583,17 @@ class Desktop:
                     if not runner.cancelled.is_set() and not self.closed.is_set():
                         count = len(current_jobs)
                         self.patrol_last_summary = f"本次 {count} 节点 · 今日 {used_mib}/{quota_mib} MiB"
-                        self.status = f"智能巡检完成：已更新 {count} 个节点（今日 {used_mib}/{quota_mib} MiB，不改变节点勾选）"
+                        should_eval_autopilot = (
+                            self.patrol_schedule.minutes is not None
+                            and self.patrol_auto_switch
+                            and not self.latch.outcome_unknown
+                        )
+                        if should_eval_autopilot:
+                            self.status = f"智能巡检完成：已更新 {count} 个节点，正在评估长效优选防抖切换…"
+                        else:
+                            self.status = f"智能巡检完成：已更新 {count} 个节点（今日 {used_mib}/{quota_mib} MiB，不改变节点勾选）"
+                if should_eval_autopilot:
+                    threading.Thread(target=self._evaluate_patrol_auto_switch_after_tick, daemon=True).start()
                 return
             with self.lock:
                 if run_kind == "retest":
@@ -1703,16 +1726,29 @@ class Desktop:
         try:
             enabled = value["enabled"]
             quota = value.get("quota_bytes", self.patrol_quota_bytes)
-            if type(enabled) is not bool or type(quota) is not int or quota not in _PATROL_QUOTAS:
+            auto_switch = value.get("auto_switch", False)
+            target_group = value.get("group", "")
+            if (
+                type(enabled) is not bool
+                or type(quota) is not int
+                or quota not in _PATROL_QUOTAS
+                or type(auto_switch) is not bool
+                or not isinstance(target_group, str)
+            ):
                 raise ValueError("巡检参数无效")
+            target_group = target_group.strip()
             with self.lock:
                 if self.running or self.refreshing or self.closed.is_set():
                     raise ValueError("测速或刷新进行中")
+                if auto_switch and self.latch.outcome_unknown:
+                    raise ValueError("上次切换结果未知，自动切换已锁定")
                 if quota != self.patrol_quota_bytes:
                     self.patrol_quota_bytes = quota
                     if self.patrol_schedule.minutes is not None and not enabled:
                         self._disarm_patrol()
                 if not enabled:
+                    self.patrol_auto_switch = auto_switch
+                    self.patrol_target_group = target_group if auto_switch else ""
                     self._disarm_patrol("智能巡检已停止")
                     self.cached_patrol_bytes_today = self.telemetry_store.patrol_bytes_used_today()
                     return {"ok": True}
@@ -1734,11 +1770,16 @@ class Desktop:
                     raise ValueError("状态已变化，未开启巡检")
                 self.patrol_schedule.arm(interval_min)
                 self.patrol_snapshots = dict(snapshots)
+                self.patrol_auto_switch = auto_switch
+                self.patrol_target_group = target_group or self.probe_group or self.suggested_group or ""
+                if self.patrol_target_group:
+                    self.probe_group = self.patrol_target_group
                 self.cached_patrol_bytes_today = self.telemetry_store.patrol_bytes_used_today()
                 self.cached_patrol_quota_day = date.today()
                 quota_mib = quota // 1_048_576
                 batch_cap = _PATROL_BATCH_BY_QUOTA.get(quota, 5)
-                self.status = f"智能巡检已开启：每 {interval_min} 分钟最多抽测 {batch_cap} 节点（1MiB/2流，日配额 {quota_mib} MiB，晚高峰预留 25%，不改节点勾选、不自动切换）"
+                auto_note = "已开启防抖切优与断线秒切" if auto_switch else "不改节点勾选、不自动切换"
+                self.status = f"智能巡检已开启：每 {interval_min} 分钟最多抽测 {batch_cap} 节点（1MiB/2流，日配额 {quota_mib} MiB，晚高峰预留 25%，{auto_note}）"
             return {"ok": True}
         except (KeyError, TypeError, ValueError, ProfileError) as exc:
             message = str(exc) if isinstance(exc, ValueError) and str(exc) else "无法开启智能巡检"
@@ -1905,14 +1946,26 @@ class Desktop:
                     failure_kind="probe_failed",
                 ))
                 hstate = self.telemetry_store.health_state(snapshot.profile.uid, active_node)
+                should_failover = False
                 with self.lock:
                     if hstate.penalty > 0:
                         self.health_probe_status = f"● 活跃异常 -{hstate.penalty:.0f}分"
                         self.health_probe_level = "danger"
+                        should_failover = (
+                            self.patrol_schedule.minutes is not None
+                            and self.patrol_auto_switch
+                            and not self.latch.outcome_unknown
+                            and not self._failover_inflight
+                            and not self.running
+                            and not self.refreshing
+                            and self._switching_count == 0
+                        )
                     else:
                         self.health_probe_status = "● 活跃探测超时(1次)"
                         self.health_probe_level = "warn"
                     self.score_revision += 1
+                if should_failover:
+                    self._trigger_active_failover(active_node, live_group, registry, snapshot, settings, _identity, controller)
         except ControllerError:
             with self.lock:
                 self.health_probe_status = "● 控制器未连通"
@@ -1923,6 +1976,282 @@ class Desktop:
             with self.lock:
                 self.health_probe_inflight = False
             self._notify_tray()
+
+    def _resolve_autopilot_group_locked(self, groups):
+        for preferred in (self.patrol_target_group, self.probe_group, self.suggested_group):
+            if preferred and any(g.name == preferred for g in groups):
+                return preferred
+        non_global = [g.name for g in groups if g.name != "GLOBAL"]
+        return non_global[0] if non_global else (groups[0].name if groups else None)
+
+    def _evaluate_patrol_auto_switch_after_tick(self):
+        # Wait briefly for _run's finally block to release self.running.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with self.lock:
+                if not self.running:
+                    break
+            time.sleep(0.02)
+        with self.lock:
+            if (
+                self.closed.is_set()
+                or self.running
+                or self.refreshing
+                or self._switching_count > 0
+                or self.latch.outcome_unknown
+                or self.patrol_schedule.minutes is None
+                or not self.patrol_auto_switch
+            ):
+                return
+            if not self.capture:
+                self.patrol_last_summary = "未选策略组（仅记分）"
+                return
+            registry, snapshot, settings, identity, groups = self.capture
+            group_name = self._resolve_autopilot_group_locked(groups)
+            if not group_name:
+                self.patrol_last_summary = "未选策略组（仅记分）"
+                return
+            all_snapshots = dict(self.patrol_snapshots or self.snapshots)
+            bridge_ready = bool(self._runtime_bridge_status.get("ready"))
+        try:
+            controller = PipeController(settings)
+            live_group = controller.group(group_name)
+        except Exception:
+            with self.lock:
+                self.patrol_last_summary = "控制器暂不可达（已跳过切换）"
+            return
+        current_id = (snapshot.profile.uid, live_group.now) if live_group.now in snapshot.names else None
+        available = {
+            (snapshot.profile.uid, member)
+            for member in live_group.all
+            if member in snapshot.names and _eligible_name(member)
+        }
+        if bridge_ready:
+            for uid, snap in all_snapshots.items():
+                if uid == snapshot.profile.uid:
+                    continue
+                for name in snap.names:
+                    if _eligible_name(name):
+                        available.add((uid, name))
+        with self.lock:
+            last_sw = self._last_autopilot_switch_at
+        decision = self.telemetry_store.evaluate_patrol_auto_switch(
+            available_identities=available,
+            current_identity=current_id,
+            last_switch_at=last_sw,
+            now=time.time(),
+        )
+        if decision.action == "switch" and decision.candidate is not None:
+            target_uid, target_node = decision.candidate
+            if decision.reason == "better_leader" and decision.margin is not None:
+                reason_msg = f"巡检托管已自动切优：{target_node}（长效 {decision.best_score:.1f} 分，领先 +{decision.margin:.1f} 分）"
+            elif decision.reason == "current_degraded":
+                reason_msg = f"当前节点已退化，巡检托管已切至：{target_node}（长效 {decision.best_score:.1f} 分）"
+            else:
+                reason_msg = f"巡检托管已自动切至优选节点：{target_node}（长效 {decision.best_score:.1f} 分）"
+            self._execute_autopilot_switch(target_uid, target_node, group_name, reason_msg, is_failover=False)
+            return
+        with self.lock:
+            if decision.reason == "already_best":
+                self.patrol_last_summary = "当前已是最优"
+            elif decision.reason == "within_margin":
+                delta = max(0.0, float(decision.margin or 0.0))
+                self.patrol_last_summary = f"仅领先 +{delta:.1f} 分，防抖保持"
+            elif decision.reason == "in_cooldown":
+                mins = max(1, int(math.ceil(float(decision.cooldown_remaining_seconds or 60.0) / 60.0)))
+                self.patrol_last_summary = f"切换冷却中（剩 {mins} 分钟）"
+            else:
+                self.patrol_last_summary = "样本积累中"
+
+    def _trigger_active_failover(self, failing_node, live_group, registry, snapshot, settings, identity, controller):
+        with self.lock:
+            if (
+                self.closed.is_set()
+                or self._failover_inflight
+                or self.running
+                or self.refreshing
+                or self._switching_count > 0
+                or self.latch.outcome_unknown
+                or self.patrol_schedule.minutes is None
+                or not self.patrol_auto_switch
+            ):
+                return
+            self._failover_inflight = True
+            last_failover = self._last_failover_switch_at
+            all_snapshots = dict(self.patrol_snapshots or self.snapshots)
+            bridge_ready = bool(self._runtime_bridge_status.get("ready"))
+            live_scores = {
+                (r.uid, r.name): r.measurement.score
+                for r in self.rows
+                if r.measurement and r.measurement.score is not None and _eligible_name(r.name)
+            }
+        try:
+            failing_id = (snapshot.profile.uid, failing_node)
+            same_candidates = [
+                (snapshot.profile.uid, member)
+                for member in live_group.all
+                if member in snapshot.names and _eligible_name(member)
+            ]
+            cross_candidates = []
+            if bridge_ready:
+                for uid, snap in all_snapshots.items():
+                    if uid == snapshot.profile.uid:
+                        continue
+                    for name in snap.names:
+                        if _eligible_name(name):
+                            cross_candidates.append((uid, name))
+            candidates = self.telemetry_store.select_failover_candidates(
+                failing_identity=failing_id,
+                same_profile_candidates=same_candidates,
+                cross_profile_candidates=cross_candidates,
+                live_scores=live_scores,
+                last_failover_at=last_failover,
+                now=time.time(),
+            )
+            if not candidates:
+                return
+            same_failures = 0
+            for cand_uid, cand_node in candidates:
+                if self.closed.is_set() or self.latch.outcome_unknown:
+                    return
+                if cand_uid != snapshot.profile.uid:
+                    if same_failures >= 2:
+                        with self.lock:
+                            self.health_probe_status = "● 多节点超时，疑似本地断网暂缓秒切"
+                            self.health_probe_level = "warn"
+                        return
+                    self._execute_autopilot_switch(
+                        cand_uid,
+                        cand_node,
+                        live_group.name,
+                        f"活跃节点“{failing_node}”连续异常，已跨订阅秒切至“{cand_node}”",
+                        is_failover=True,
+                    )
+                    return
+                try:
+                    delay_ms = controller.probe_node_delay(cand_node, timeout_ms=2500)
+                except (ProbeError, ControllerError):
+                    same_failures += 1
+                    continue
+                self._execute_autopilot_switch(
+                    cand_uid,
+                    cand_node,
+                    live_group.name,
+                    f"检测到“{failing_node}”异常，已自动秒切至“{cand_node}”（{round(delay_ms)}ms）",
+                    is_failover=True,
+                )
+                return
+            if same_failures >= 2:
+                with self.lock:
+                    self.health_probe_status = "● 备选均超时，疑似断网暂缓切换"
+                    self.health_probe_level = "warn"
+        finally:
+            with self.lock:
+                self._failover_inflight = False
+
+    def _execute_autopilot_switch(self, target_uid, target_node, group_name, reason_summary, is_failover=False):
+        switching_entered = False
+        try:
+            with self.lock:
+                if (
+                    self.closed.is_set()
+                    or self.running
+                    or self.refreshing
+                    or self._switching_count > 0
+                    or self.latch.outcome_unknown
+                    or self.patrol_schedule.minutes is None
+                    or not self.patrol_auto_switch
+                ):
+                    return False
+                self._switching_count += 1
+                switching_entered = True
+                generation = self.generation
+                capture = self.capture
+            if not capture:
+                return False
+            registry, snapshot, settings, identity, _groups = capture
+            if target_uid != snapshot.profile.uid:
+                outcome, message = self._hot_switch_cross_profile(
+                    target_uid,
+                    target_node,
+                    group_name,
+                    measurement=None,
+                    generation=generation,
+                    is_cancelled=lambda: self.closed.is_set(),
+                    allow_pending_fallback=False,
+                )
+                with self.lock:
+                    if outcome == "outcome_unknown":
+                        self.patrol_auto_switch = False
+                        self._disarm_patrol(message)
+                    elif outcome in ("switched", "confirmed_noop"):
+                        now_ts = time.time()
+                        self._last_autopilot_switch_at = now_ts
+                        if is_failover:
+                            self._last_failover_switch_at = now_ts
+                        self.patrol_last_summary = f"已秒切至 {target_node}" if is_failover else f"已切优至 {target_node}"
+                        self.status = reason_summary
+                        self.score_revision += 1
+                    else:
+                        self.status = f"巡检跨订阅切换暂缓：{message}"
+                return outcome in ("switched", "confirmed_noop")
+
+            switch = AssistedSwitch(registry, snapshot, target_node, latch=self.latch)
+            groups_now = switch.prepare()
+            found = next((g for g in groups_now if g.name == group_name), None)
+            if found is None or switch.settings != settings or switch.controller.identity != identity:
+                with self.lock:
+                    self.status = "巡检自动切换暂缓：策略组或控制器已变化，下轮继续"
+                return False
+            if found.now == target_node:
+                with self.lock:
+                    self.patrol_last_summary = "当前已是最优"
+                return True
+
+            def authorized():
+                with self.lock:
+                    return (
+                        generation == self.generation
+                        and not self.closed.is_set()
+                        and self.patrol_schedule.minutes is not None
+                        and self.patrol_auto_switch
+                    )
+
+            outcome = switch.apply(group_name, authorized)
+            with self.lock:
+                if outcome == "outcome_unknown":
+                    self.patrol_auto_switch = False
+                    self._invalidate()
+                    self._disarm_patrol("切换结果未知，请到 Clash Verge 手动核验；巡检托管与自动切换已锁定")
+                    return False
+                if outcome in ("switched", "confirmed_noop"):
+                    now_ts = time.time()
+                    self._last_autopilot_switch_at = now_ts
+                    if is_failover:
+                        self._last_failover_switch_at = now_ts
+                    if outcome == "switched":
+                        if found.now in snapshot.names and found.now in found.all and found.now != target_node:
+                            self.undo = (snapshot.profile.uid, found.now, group_name, target_node,
+                                         registry, snapshot, settings, identity)
+                        self.groups = [
+                            {"name": g["name"], "now": target_node if g["name"] == group_name else g["now"]}
+                            for g in self.groups
+                        ]
+                        self.patrol_last_summary = f"已秒切至 {target_node}" if is_failover else f"已切优至 {target_node}"
+                        self.status = reason_summary
+                        self.score_revision += 1
+                    return True
+                self.status = "巡检自动切换暂缓（环境或策略组变化），巡检继续运行"
+                return False
+        except Exception:
+            with self.lock:
+                self.status = "巡检自动切换暂缓，下轮继续运行"
+            return False
+        finally:
+            if switching_entered:
+                with self.lock:
+                    self._switching_count = max(0, self._switching_count - 1)
+                self._notify_tray()
 
     def _poll_patrol(self):
         today = date.today()

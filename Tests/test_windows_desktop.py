@@ -364,10 +364,10 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(self.app.get_state()["running"])
         self.assertEqual(len(phases), 2)
         self.assertEqual((phases[0].parallel, phases[0].jobs[0].download_bytes, phases[0].jobs[0].streams),
-                         (10, 1_048_576, 2))
+                         (6, 1_048_576, 2))
         self.assertEqual([(j.name, j.download_bytes, j.streams) for j in phases[1].jobs],
                          [("beta", 20 * 1_048_576, 4)])
-        self.assertEqual(phases[1].parallel, 2)
+        self.assertEqual(phases[1].parallel, 1)
         self.assertEqual((phases[0].jobs[0].latency_timeout, phases[0].jobs[0].download_timeout), ("3s", "3s"))
         self.assertEqual((phases[1].jobs[0].latency_timeout, phases[1].jobs[0].download_timeout), ("3s", "3s"))
         state = self.app.get_state()
@@ -1180,6 +1180,81 @@ class DesktopTests(unittest.TestCase):
                 time.sleep(.01)
         hist = self.app.get_history({"window": "7d"})
         self.assertEqual(hist["summaries"], [])
+
+    def test_patrol_auto_switch_and_active_failover(self):
+        from Windows.controller import Group, ProbeError
+        from Windows.telemetry_history import TelemetrySampleRecord
+
+        self.assertTrue(self.app.refresh()["ok"])
+        executable = self.root / "fixture.exe"
+        executable.touch()
+        self.app.executable = executable
+
+        now = time.time()
+        for node, score in (("alpha", 76.0), ("beta", 92.0)):
+            for i in range(4):
+                self.app.telemetry_store.record_sample(TelemetrySampleRecord(
+                    timestamp=now - (i + 1) * 1800, profile_uid="u1", profile_name="first",
+                    node_name=node, node_type="vless", source="manual",
+                    requested_bytes=20 * 1_048_576, streams=4, download_complete=True,
+                    download_bytes_per_second=12_000_000.0, latency_ms=35.0, jitter_ms=2.0,
+                    head_attempts=6, head_successes=6, composite_score=score, is_peak_hour=False,
+                ))
+
+        fake_group = Group("Proxy", "alpha", ("alpha", "beta"))
+        fake_settings = object()
+        fake_identity = ("pipe", 1)
+        with self.app.lock:
+            self.app.capture = (self.app.registry, self.app.snapshots["u1"], fake_settings, fake_identity, [fake_group])
+            self.app.groups = [{"name": "Proxy", "now": "alpha"}]
+            self.app.suggested_group = "Proxy"
+
+        res = self.app.set_patrol({
+            "enabled": True, "quota_bytes": 80 * 1_048_576,
+            "auto_switch": True, "group": "Proxy",
+        })
+        self.assertTrue(res["ok"], res)
+        st = self.app.get_state()
+        self.assertTrue(st["patrol"]["armed"])
+        self.assertTrue(st["patrol"]["auto_switch"])
+        self.assertEqual(st["patrol"]["group"], "Proxy")
+
+        switched_targets = []
+
+        class FakeCtrl:
+            def __init__(self, _settings):
+                self.identity = fake_identity
+            def group(self, _name):
+                cur = switched_targets[-1] if switched_targets else "alpha"
+                return Group("Proxy", cur, ("alpha", "beta"))
+            def probe_node_delay(self, node, timeout_ms=3500):
+                if node == "beta":
+                    raise ProbeError("timeout")
+                return 38.0
+
+        class FakeAssistedSwitch:
+            def __init__(self, _registry, _snapshot, node, _measurement=None, latch=None):
+                self.node = node
+                self.settings = fake_settings
+                self.controller = FakeCtrl(fake_settings)
+            def prepare(self):
+                return [self.controller.group("Proxy")]
+            def apply(self, _group, authorized):
+                if not authorized():
+                    return "not_attempted"
+                switched_targets.append(self.node)
+                return "switched"
+
+        with patch("Windows.desktop.PipeController", FakeCtrl), patch("Windows.desktop.AssistedSwitch", FakeAssistedSwitch):
+            self.app._evaluate_patrol_auto_switch_after_tick()
+            self.assertEqual(switched_targets, ["beta"])
+            self.assertIsNotNone(self.app.patrol_schedule.minutes)
+            # Now beta fails 2 consecutive passive health probes -> pre-probes alpha (38ms) and fails over to alpha
+            self.app._run_health_probe()
+            self.assertEqual(switched_targets, ["beta"])
+            self.app._run_health_probe()
+            self.assertEqual(switched_targets, ["beta", "alpha"])
+            self.assertIsNotNone(self.app.patrol_schedule.minutes)
 
 
 if __name__ == "__main__":

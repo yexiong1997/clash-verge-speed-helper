@@ -769,7 +769,7 @@ class WindowsRowModelTests(unittest.TestCase):
         self.assertTrue(value["dialogHidden"])
         self.assertEqual(len(value["calls"]), 1)
         self.assertEqual(value["calls"][0]["fn"], "start_funnel")
-        self.assertEqual(value["calls"][0]["value"]["top_count"], 10)
+        self.assertEqual(value["calls"][0]["value"]["top_count"], 6)
         self.assertFalse(value["calls"][0]["value"]["auto_switch"])
 
     def test_retest_best_preserves_original_group_and_auto_switch(self):
@@ -1092,6 +1092,7 @@ process.stdin.on('end', () => {
     def test_patrol_info_popover_and_dynamic_tooltip(self):
         html = (ROOT / "Windows/ui/index.html").read_text(encoding="utf-8")
         self.assertIn('id="patrol-info"', html)
+        self.assertIn('id="patrol-auto"', html)
         self.assertIn('id="patrol-popover"', html)
         result = _run_bridge_driver("patrol-info-popover")
         value = json.loads(result.stdout)

@@ -414,7 +414,7 @@ func multiJobs(_ batch: MultiPreparedBatch) -> [MultiBatchJob] {
     return jobs
 }
 
-let multiFunnelMaxPromoted = 10
+let multiFunnelMaxPromoted = 6
 
 struct MultiRow {
     let identity: MultiIdentity
@@ -2354,6 +2354,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let liveModeButton = MultiClearGlassButton(title: "实时测速", style: .clearPrimary, height: 24, hPadding: 10, fontSize: 11)
     private let historyModeButton = MultiClearGlassButton(title: "长效优选", style: .clearSubtle, height: 24, hPadding: 10, fontSize: 11)
     private let patrolQuotaPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let patrolAutoSwitch = MultiToggleCheckbox(title: "自动切优", fontSize: 11)
     private let patrolButton = MultiClearGlassButton(title: "开启巡检", style: .clearSecondary, height: 22, hPadding: 9, fontSize: 11)
     private let patrolInfoButton = MultiClearGlassButton(title: "", symbol: "questionmark.circle", style: .clearSubtle, height: 20, hPadding: 5, fontSize: 11)
     private var patrolInfoPopover: NSPopover?
@@ -2439,6 +2440,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private static let prefModeIndexKey = "clash.multi.pref.modeIndex"
     private static let prefIntervalIndexKey = "clash.multi.pref.intervalIndex"
     private static let prefPatrolQuotaIndexKey = "clash.multi.pref.patrolQuotaIndex"
+    private static let prefPatrolAutoSwitchKey = "clash.multi.pref.patrolAutoSwitch"
     private static let prefTopNKey = "clash.multi.pref.topN"
     private var lastLiveStatusUpdateAt: TimeInterval = 0
     private var displayOptionsObserver: NSObjectProtocol?
@@ -2511,6 +2513,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var cachedPatrolBytesToday: Int = 0
     private var cachedPatrolQuotaDay: Date = Calendar.current.startOfDay(for: Date())
     private var patrolLastSummaryText: String = ""
+    private var lastAutopilotSwitchAt: TimeInterval?
+    private var lastFailoverSwitchAt: TimeInterval?
+    private var failoverInFlight = false
     private var healthProbeTimer: Timer?
     private var healthProbeInFlight = false
     private var healthProbeStatusText: String = "● 活跃探测 待命"
@@ -2862,6 +2867,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let patrolHelp = buildPatrolToolTip()
         patrolButton.toolTip = patrolHelp
         patrolQuotaPopup.toolTip = patrolHelp
+        patrolAutoSwitch.toolTip = patrolHelp
         patrolInfoButton.toolTip = patrolHelp
         patrolStatusLabel.toolTip = patrolHelp
     }
@@ -3052,7 +3058,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         clearProfilesButton.target = self; clearProfilesButton.action = #selector(clearAllProfiles(_:))
         refreshButton.target = self; refreshButton.action = #selector(refresh(_:))
         funnelButton.target = self; funnelButton.action = #selector(startFunnelTest(_:))
-        funnelButton.toolTip = "先以 10 并发、快速模式（2流）对已勾选节点各测 1 MiB 初筛，再自动取综合分前 10 名以 2 并发、精确模式（4流）20 MiB 加压复测"
+        funnelButton.toolTip = "先以 6 并发、快速模式（2流）对已勾选节点各测 1 MiB 初筛，再自动取综合分前 6 名以 1 并发独占带宽、精确模式（4流）20 MiB 加压复测"
         loadTestButton.target = self; loadTestButton.action = #selector(startLoadTest(_:))
         loadTestButton.toolTip = "设为 2 并发、精确模式（4流）、每节点 20 MiB，立即对所有已勾选节点开始加压测速"
         switchResultButton.target = self; switchResultButton.action = #selector(switchSelectedResult(_:))
@@ -3418,6 +3424,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         patrolQuotaPopup.target = self; patrolQuotaPopup.action = #selector(patrolQuotaChanged(_:))
         patrolQuotaPopup.widthAnchor.constraint(equalToConstant: 84).isActive = true
 
+        patrolAutoSwitch.state = .off
+        patrolAutoSwitch.target = self; patrolAutoSwitch.action = #selector(patrolAutoSwitchChanged(_:))
+
         let patrolPill = MultiClearFrostedSurface(style: .clearSecondary, cornerRadius: 14, isCapsule: true)
         patrolPill.translatesAutoresizingMaskIntoConstraints = false
         patrolPill.heightAnchor.constraint(equalToConstant: 28).isActive = true
@@ -3426,6 +3435,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             label("巡检", size: 11, weight: .medium, color: MultiPalette.muted),
             makeCapsuleDivider(),
             patrolQuotaPopup,
+            patrolAutoSwitch,
             patrolButton,
             patrolInfoButton
         ], spacing: 5)
@@ -3833,6 +3843,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let idx = defaults.integer(forKey: Self.prefPatrolQuotaIndexKey)
             if patrolQuotaBytesValues.indices.contains(idx) { patrolQuotaPopup.selectItem(at: idx) }
         }
+        if defaults.object(forKey: Self.prefPatrolAutoSwitchKey) != nil {
+            patrolAutoSwitch.state = defaults.bool(forKey: Self.prefPatrolAutoSwitchKey) ? .on : .off
+        }
         if let topN = defaults.string(forKey: Self.prefTopNKey),
            let v = Int(topN), (1...2000).contains(v) {
             topNBox.stringValue = "\(v)"
@@ -3857,6 +3870,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         if patrolQuotaBytesValues.indices.contains(patrolQuotaPopup.indexOfSelectedItem) {
             defaults.set(patrolQuotaPopup.indexOfSelectedItem, forKey: Self.prefPatrolQuotaIndexKey)
         }
+        defaults.set(patrolAutoSwitch.state == .on, forKey: Self.prefPatrolAutoSwitchKey)
         let trimmedTopN = topNBox.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if let v = Int(trimmedTopN), (1...2000).contains(v) {
             defaults.set("\(v)", forKey: Self.prefTopNKey)
@@ -3934,6 +3948,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let patrolHelp = buildPatrolToolTip()
         patrolButton.toolTip = patrolHelp
         patrolQuotaPopup.toolTip = patrolHelp
+        patrolAutoSwitch.toolTip = patrolHelp
         patrolInfoButton.toolTip = patrolHelp
         patrolStatusLabel.toolTip = patrolHelp
         healthStatusLabel.stringValue = healthProbeStatusText
@@ -3946,13 +3961,16 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let batchCap = currentPatrolMaxPerTick
         let nightCap = max(2, batchCap / 2)
         let peakReserveMiB = max(1, quotaMiB / 4)
+        let autoModeLine = patrolAutoSwitch.state == .on
+            ? "已开启「自动切优」：长效分领先 ≥5 分且满 15 分钟冷却自动切优，当前节点连续 2 次探测异常先验活候选再秒切自愈。"
+            : "当前仅测速记分（不会自动切换）；勾选「自动切优」即可启用防抖切优与断线秒切自愈。"
         let stateLine = patrolStatusLabel.stringValue
         return """
-        智能巡检（后台低干扰积累长效评分）
+        智能巡检（后台低干扰积累长效评分与托管切优）
         • 按配额自动配速：每 \(intervalMin) 分钟以 2 并发抽测最多 \(batchCap) 节点（深夜 01:00–07:00 减半至 \(nightCap) 节点，每节点 1 MiB / 2 流），结果归档至「长效优选榜」。
         • 智能轮换挑点：健康扣分旗舰 5 分钟快复核 + 合格守擂 90 分钟轮换（晚高峰 45 分钟且首轮直测）+ 多订阅轮询冷启动与潜力节点快速毕业。
         • 死节点退避与晚高峰保护：连续失败节点严格退避 2~24 小时不重复探测（失败仅计 ≤256 KiB）；20:00 前预留 25%（约 \(peakReserveMiB) MiB）供晚高峰及夜间采样。
-        • 只测速不改动节点勾选，也不会自动切换代理节点；支持托盘后台运行。
+        • \(autoModeLine) 绝不改动节点勾选，支持托盘后台运行。
         当前状态：\(stateLine)（今日 \(usedMiB)/\(quotaMiB) MiB）
         """
     }
@@ -3979,7 +3997,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             "• 全天均衡配速：按日配额自动控速（深夜 01:00–07:00 减半至 \(nightCap) 节点），20:00 前预留 25% 给晚高峰采样，避免通宵或午前耗尽预算。",
             "• 守擂轮换与冷启动：健康扣分旗舰 5 分钟快复核；合格主力 90 分钟轮换（晚高峰 45 分钟）；多订阅交错探索并优先助推 1–2 样本潜力节点达标。",
             "• 死节点严格退避：连续失败节点自动跳过 2~24 小时指数退避窗口，失败探针仅计低额防空转成本（≤256 KiB）。",
-            "• 低干扰且安全：仅 2 并发 1 MiB 轻量采样，绝不改勾选、不会自动切换节点，支持托盘后台运行。"
+            "• 可选托管切优与断线秒切：勾选「自动切优」后，仅当新节点 24h+7d 综合分领先 ≥5 分且满 15 分钟冷却才自动切优（当前节点退化则直通）；60 秒活跃探测连败 2 次将先验活备选再秒切自愈。"
         ]
         var items: [NSView] = [titleLbl, subLbl]
         for line in bullets {
@@ -4803,6 +4821,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         parallelBox.isEnabled = !busy; sizePopup.isEnabled = !busy; modePopup.isEnabled = !busy
         intervalPopup.isEnabled = !busy
         patrolQuotaPopup.isEnabled = !busy
+        patrolAutoSwitch.isEnabled = !busy && !switchOutcomeUnknown
         scheduleButton.isEnabled = schedule.isArmed || (readyForAction && hasNodes)
         patrolButton.isEnabled = patrolSchedule.isArmed || (readyForAction && hasPreviewRows)
         startButton.isEnabled = readyForAction && (hasNodes || hasHistoryBatch); stopButton.isEnabled = busy && !cancelled
@@ -5316,7 +5335,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
               let quickIndex = sizeValues.firstIndex(of: 1 * 1_048_576) else { return }
         if viewMode == .history { setViewMode(.live, announce: false) }
         disarm(); pendingWinner = nil; pendingManual = nil
-        parallelBox.stringValue = "10"; modePopup.selectItem(at: 0); sizePopup.selectItem(at: quickIndex)
+        parallelBox.stringValue = "6"; modePopup.selectItem(at: 0); sizePopup.selectItem(at: quickIndex)
         funnelStage = 1; funnelPromotedSelection = nil
         currentRunSource = .funnelStage1
         updateControls()
@@ -6054,7 +6073,13 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let usedMiB = Int(ceil(Double(cachedPatrolBytesToday) / 1_048_576.0))
             let quotaMiB = currentPatrolQuotaBytes / 1_048_576
             patrolLastSummaryText = "本次 \(testedCount) 节点 · 今日 \(usedMiB)/\(quotaMiB) MiB"
-            abort(token, "智能巡检完成：已更新 \(testedCount) 个节点（今日 \(usedMiB)/\(quotaMiB) MiB，不改变节点勾选）。")
+            let autoActive = patrolSchedule.isArmed && patrolAutoSwitch.state == .on && !switchOutcomeUnknown
+            abort(token, autoActive
+                  ? "智能巡检完成：已更新 \(testedCount) 个节点，正在评估长效优选防抖切换…"
+                  : "智能巡检完成：已更新 \(testedCount) 个节点（今日 \(usedMiB)/\(quotaMiB) MiB，不改变节点勾选）。")
+            if autoActive {
+                evaluatePatrolAutoSwitchAfterTick()
+            }
             return
         }
         clearSortColumn()
@@ -6074,7 +6099,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             runIdentities = []
             runJobIdentity = [:]
             cascadeHighlightedIdentities = promoted
-            parallelBox.stringValue = "2"; modePopup.selectItem(at: 1); sizePopup.selectItem(at: size20Index)
+            parallelBox.stringValue = "1"; modePopup.selectItem(at: 1); sizePopup.selectItem(at: size20Index)
             reloadVisibleRows(preserving: highlighted); updateControls()
             for (visIdx, rowIdx) in visibleRows.enumerated() where rows.indices.contains(rowIdx) && promoted.contains(rows[rowIdx].identity) {
                 if let rv = resultTable.rowView(atRow: visIdx, makeIfNecessary: false) as? MultiResultRowView {
@@ -6533,7 +6558,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             disarm(); message = "环境或策略组校验失败；未发起 PUT，定时已停止。"
         case .outcomeUnknown:
             lastUndoSwitchChoice = nil; lastUndoTargetNodeName = nil
-            disarm(); switchOutcomeUnknown = true; pendingWinner = nil; pendingManual = nil; autoSwitch.state = .off
+            disarm(); disarmPatrol(); switchOutcomeUnknown = true; pendingWinner = nil; pendingManual = nil; autoSwitch.state = .off; patrolAutoSwitch.state = .off
             message = "切换结果未知：PUT 可能已发生。定时已停止，本次运行不再尝试切换；请在 Verge 核对，切勿重试。"
             showWarning("切换结果未知", message)
         }
@@ -7462,6 +7487,21 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         updateControls()
     }
 
+    @objc private func patrolAutoSwitchChanged(_ sender: Any?) {
+#if !MULTI_UI_TEST
+        saveErgonomicPreferences()
+#endif
+        guard !busy else { return }
+        if patrolAutoSwitch.state == .on {
+            status.stringValue = selectedGroupCapture() != nil
+                ? "已开启巡检自动切优与断线秒切（领先 ≥5 分且满 15 分钟冷却自动切优，活跃节点连败 2 次验活后秒切）。"
+                : "已勾选巡检自动切优；请先在主界面选择策略组以启用自动切换与断线秒切。"
+        } else {
+            status.stringValue = "已关闭巡检自动切优，巡检仅测速归档不自动切换。"
+        }
+        updateControls()
+    }
+
     @objc private func togglePatrol(_ sender: Any?) {
         guard !closed else { return }
         if patrolSchedule.isArmed {
@@ -7494,7 +7534,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 self.patrolButton.title = "停止巡检"
                 let intervalMin = Int(interval / 60)
                 let batchCap = self.currentPatrolMaxPerTick
-                self.status.stringValue = "智能巡检已开启：每 \(intervalMin) 分钟最多抽测 \(batchCap) 节点（1MiB/2流，日配额 \(quotaMiB) MiB，晚高峰预留 25%，不改节点勾选、不自动切换）。"
+                let autoNote = self.patrolAutoSwitch.state == .on
+                    ? "已开启防抖切优与断线秒切"
+                    : "不改节点勾选、不自动切换"
+                self.status.stringValue = "智能巡检已开启：每 \(intervalMin) 分钟最多抽测 \(batchCap) 节点（1MiB/2流，日配额 \(quotaMiB) MiB，晚高峰预留 25%，\(autoNote)）。"
                 self.updateControls()
             }
         }
@@ -7649,6 +7692,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                         }
                         self.updatePatrolStatusText()
                         if self.viewMode == .history { self.refreshHistoryLeaderboard() }
+                        if state.penalty > 0 && self.patrolSchedule.isArmed && self.patrolAutoSwitch.state == .on &&
+                           !self.switchOutcomeUnknown && !self.failoverInFlight && !self.busy && !self.groupRefreshInFlight {
+                            self.triggerActiveFailover(failingNode: activeNode, capture: capture, liveGroup: liveGroup)
+                        }
                     }
                 case .failure(.transportError), .failure(.invalidSettings), .failure(.invalidNode),
                      .failure(.invalidGroupName), .failure(.notSelector), .failure(.nodeNotMember),
@@ -7656,6 +7703,313 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                     self.healthProbeStatusText = "● 控制器未连通"
                     self.healthProbeStatusColor = MultiPalette.muted
                     self.updatePatrolStatusText()
+                }
+            }
+        }
+    }
+    private func resolveAutopilotProfile(for identity: TelemetryIdentity) -> (MultiProfileSnapshot, String)? {
+        let profiles = patrolArmedBatch?.profiles ?? selectionPreview?.profiles ?? []
+        guard let profile = profiles.first(where: { $0.option.id == identity.profile }),
+              let nodeName = String(data: identity.node, encoding: .utf8),
+              profile.names.contains(where: { multiBytesEqual($0, nodeName) }) else { return nil }
+        return (profile, nodeName)
+    }
+
+    private func evaluatePatrolAutoSwitchAfterTick() {
+        guard !closed, !busy, !groupRefreshInFlight, !switchOutcomeUnknown,
+              patrolSchedule.isArmed, patrolAutoSwitch.state == .on else { return }
+        guard let capture = selectedGroupCapture() else {
+            patrolLastSummaryText = "未选策略组（仅记分）"
+            updatePatrolStatusText()
+            return
+        }
+        let controller = ClashController(settings: ControllerSettings(socket: capture.controller.path, secret: ""))
+        controller.group(capture.groupName) { [weak self] groupResult in
+            guard let self, !self.closed, !self.busy, !self.groupRefreshInFlight,
+                  self.patrolSchedule.isArmed, self.patrolAutoSwitch.state == .on,
+                  !self.switchOutcomeUnknown else { return }
+            guard case .success(let liveGroup) = groupResult,
+                  multiBytesEqual(liveGroup.name, capture.groupName) else {
+                self.patrolLastSummaryText = "控制器暂不可达（已跳过切换）"
+                self.updatePatrolStatusText()
+                return
+            }
+            let currentID: TelemetryIdentity? = capture.profile.names.contains(where: { multiBytesEqual($0, liveGroup.now) })
+                ? TelemetryIdentity(profile: capture.profile.option.id, nodeName: liveGroup.now)
+                : nil
+            var available = Set<TelemetryIdentity>()
+            for member in liveGroup.all where multiAutomaticNodeIsCandidate(member) &&
+                capture.profile.names.contains(where: { multiBytesEqual($0, member) }) {
+                available.insert(TelemetryIdentity(profile: capture.profile.option.id, nodeName: member))
+            }
+#if !MULTI_UI_TEST
+            let allProfiles = self.patrolArmedBatch?.profiles ?? self.selectionPreview?.profiles ?? []
+            for p in allProfiles where p.option.id != capture.profile.option.id {
+                for name in p.names where multiAutomaticNodeIsCandidate(name) {
+                    available.insert(TelemetryIdentity(profile: p.option.id, nodeName: name))
+                }
+            }
+#endif
+            let nowEpoch = Date().timeIntervalSince1970
+            let decision = self.telemetryStore.evaluatePatrolAutoSwitch(
+                availableIdentities: available,
+                currentIdentity: currentID,
+                lastSwitchAt: self.lastAutopilotSwitchAt,
+                now: nowEpoch
+            )
+            switch decision {
+            case .switchTo(let candidate, let score, _, let reason):
+                guard let (_, nodeName) = self.resolveAutopilotProfile(for: candidate) else { return }
+                let msg: String
+                switch reason {
+                case .betterLeader(let margin):
+                    msg = String(format: "巡检托管已自动切优：%@（长效 %.1f 分，领先 +%.1f 分）", nodeName, score, margin)
+                case .currentDegraded:
+                    msg = String(format: "当前节点已退化，巡检托管已切至：%@（长效 %.1f 分）", nodeName, score)
+                case .currentUnscored:
+                    msg = String(format: "巡检托管已自动切至优选节点：%@（长效 %.1f 分）", nodeName, score)
+                }
+                self.executeAutopilotSwitch(target: candidate, groupName: capture.groupName, reasonSummary: msg, isFailover: false)
+            case .hold(let reason, _, _, _):
+                switch reason {
+                case .alreadyBest:
+                    self.patrolLastSummaryText = "当前已是最优"
+                case .withinMargin(let delta, _):
+                    self.patrolLastSummaryText = String(format: "仅领先 +%.1f 分，防抖保持", max(0.0, delta))
+                case .inCooldown(let remaining):
+                    let mins = max(1, Int(ceil(remaining / 60.0)))
+                    self.patrolLastSummaryText = "切换冷却中（剩 \(mins) 分钟）"
+                case .noQualifiedCandidate:
+                    self.patrolLastSummaryText = "样本积累中"
+                }
+                self.updatePatrolStatusText()
+            }
+        }
+    }
+
+    private func triggerActiveFailover(failingNode: String, capture: MultiSwitchCapture, liveGroup: ProxyGroup) {
+        guard !closed, !failoverInFlight, !busy, !groupRefreshInFlight, !switchOutcomeUnknown,
+              patrolSchedule.isArmed, patrolAutoSwitch.state == .on else { return }
+        let failingID = TelemetryIdentity(profile: capture.profile.option.id, nodeName: failingNode)
+        let sameProfileCandidates: [TelemetryIdentity] = liveGroup.all.compactMap { member in
+            guard multiAutomaticNodeIsCandidate(member),
+                  capture.profile.names.contains(where: { multiBytesEqual($0, member) }) else { return nil }
+            return TelemetryIdentity(profile: capture.profile.option.id, nodeName: member)
+        }
+        var crossProfileCandidates: [TelemetryIdentity] = []
+#if !MULTI_UI_TEST
+        let allProfiles = patrolArmedBatch?.profiles ?? selectionPreview?.profiles ?? []
+        for p in allProfiles where p.option.id != capture.profile.option.id {
+            for name in p.names where multiAutomaticNodeIsCandidate(name) {
+                crossProfileCandidates.append(TelemetryIdentity(profile: p.option.id, nodeName: name))
+            }
+        }
+#endif
+        var liveScores: [TelemetryIdentity: Double] = [:]
+        for row in rows {
+            if let sc = row.eligibleScore {
+                liveScores[TelemetryIdentity(profile: row.identity.profile, node: row.identity.node)] = sc
+            }
+        }
+        let nowEpoch = Date().timeIntervalSince1970
+        let candidates = telemetryStore.selectFailoverCandidates(
+            failingIdentity: failingID,
+            sameProfileCandidates: sameProfileCandidates,
+            crossProfileCandidates: crossProfileCandidates,
+            liveScores: liveScores,
+            lastFailoverAt: lastFailoverSwitchAt,
+            now: nowEpoch
+        )
+        guard !candidates.isEmpty else { return }
+        failoverInFlight = true
+        let controller = ClashController(settings: ControllerSettings(socket: capture.controller.path, secret: ""))
+        probeFailoverCandidates(
+            candidates: candidates,
+            index: 0,
+            sameProfileProbedFailures: 0,
+            failingNode: failingNode,
+            capture: capture,
+            controller: controller
+        )
+    }
+
+    private func probeFailoverCandidates(
+        candidates: [TelemetryIdentity],
+        index: Int,
+        sameProfileProbedFailures: Int,
+        failingNode: String,
+        capture: MultiSwitchCapture,
+        controller: ClashController
+    ) {
+        guard !closed, patrolSchedule.isArmed, patrolAutoSwitch.state == .on,
+              !switchOutcomeUnknown, !busy else {
+            failoverInFlight = false
+            return
+        }
+        guard candidates.indices.contains(index) else {
+            failoverInFlight = false
+            if sameProfileProbedFailures >= 2 {
+                healthProbeStatusText = "● 备选均超时，疑似断网暂缓切换"
+                healthProbeStatusColor = MultiPalette.warning
+                updatePatrolStatusText()
+            }
+            return
+        }
+        let candidate = candidates[index]
+        guard let (_, nodeName) = resolveAutopilotProfile(for: candidate) else {
+            probeFailoverCandidates(
+                candidates: candidates, index: index + 1,
+                sameProfileProbedFailures: sameProfileProbedFailures,
+                failingNode: failingNode, capture: capture, controller: controller
+            )
+            return
+        }
+        if candidate.profile != capture.profile.option.id {
+            // If >=2 same-profile backups already timed out, assume local internet is down.
+            if sameProfileProbedFailures >= 2 {
+                failoverInFlight = false
+                healthProbeStatusText = "● 多节点超时，疑似本地断网暂缓秒切"
+                healthProbeStatusColor = MultiPalette.warning
+                updatePatrolStatusText()
+                return
+            }
+            failoverInFlight = false
+            executeAutopilotSwitch(
+                target: candidate,
+                groupName: capture.groupName,
+                reasonSummary: "活跃节点 ‘\(failingNode)’ 连续异常，已跨订阅秒切至 ‘\(nodeName)’。",
+                isFailover: true
+            )
+            return
+        }
+        controller.probeNodeDelay(node: nodeName, timeoutMs: 2500) { [weak self] probeResult in
+            guard let self, !self.closed else { return }
+            switch probeResult {
+            case .success(let delayMs):
+                self.failoverInFlight = false
+                let msg = "检测到 ‘\(failingNode)’ 异常，已自动秒切至 ‘\(nodeName)’（\(Int(round(delayMs)))ms）。"
+                self.executeAutopilotSwitch(target: candidate, groupName: capture.groupName, reasonSummary: msg, isFailover: true)
+            case .failure:
+                self.probeFailoverCandidates(
+                    candidates: candidates,
+                    index: index + 1,
+                    sameProfileProbedFailures: sameProfileProbedFailures + 1,
+                    failingNode: failingNode,
+                    capture: capture,
+                    controller: controller
+                )
+            }
+        }
+    }
+
+    private func executeAutopilotSwitch(target: TelemetryIdentity, groupName: String, reasonSummary: String, isFailover: Bool) {
+        guard !closed, !busy, !groupRefreshInFlight, !switchOutcomeUnknown,
+              patrolSchedule.isArmed, patrolAutoSwitch.state == .on else { return }
+        guard let (profile, nodeName) = resolveAutopilotProfile(for: target) else { return }
+#if !MULTI_UI_TEST
+        if registry.first(where: { $0.isCurrent })?.id != profile.option.id {
+            let nowEpoch = Date().timeIntervalSince1970
+            lastAutopilotSwitchAt = nowEpoch
+            if isFailover { lastFailoverSwitchAt = nowEpoch }
+            pendingWinner = nil
+            pendingManual = MultiPickerChoice(profile: profile, node: nodeName)
+            status.stringValue = reasonSummary
+            runtimeSwitchProfile(profile.option)
+            return
+        }
+#endif
+        guard let token = schedule.beginManualRun() else { return }
+        cancelled = false; runScheduled = false; activeRunKind = .none; activeToken = token
+        busy = true; updateControls()
+        status.stringValue = isFailover ? "正在执行断线秒切自愈…" : "正在执行巡检自动切优…"
+        let root = self.root
+        DispatchQueue.global(qos: .userInitiated).async {
+            let identity = multiProfileSnapshotMatches(root: root, profile: profile) ?
+                multiWaitForLocalController(root: root) : nil
+            DispatchQueue.main.async {
+                guard self.activeToken == token else { return }
+                guard self.allowed(token, scheduled: false), let identity = identity else {
+                    self.abort(token, "巡检自动切换暂缓：本地控制器暂不可达，巡检继续运行。")
+                    return
+                }
+                let coordinator = AssistedSwitchCoordinator(
+                    root: root,
+                    settings: ControllerSettings(socket: identity.path, secret: ""),
+                    manualNodeName: nodeName,
+                    profileUID: profile.option.uid,
+                    profilePath: profile.option.path,
+                    measuredYAML: profile.data
+                )
+                self.switchCoordinator = coordinator
+                coordinator.prepare { preparation in
+                    guard self.activeToken == token else { return }
+                    guard self.allowed(token, scheduled: false) else {
+                        self.abort(token, "操作已停止，未发起巡检切换。")
+                        return
+                    }
+                    guard case .ready(let catalogue) = preparation else {
+                        self.abort(token, "巡检自动切换暂缓：当前订阅快照暂不可验证，下轮继续。")
+                        return
+                    }
+                    let matches = catalogue.groups.filter { multiBytesEqual($0.name, groupName) }
+                    guard matches.count == 1,
+                          matches[0].all.contains(where: { multiBytesEqual($0, nodeName) }) else {
+                        self.abort(token, "巡检自动切换暂缓：策略组或成员已变化，下轮继续。")
+                        return
+                    }
+                    let liveNow = matches[0].now
+                    if multiBytesEqual(liveNow, nodeName) {
+                        self.patrolLastSummaryText = "当前已是最优"
+                        self.abort(token, "策略组本已选中 ‘\(nodeName)’，无需切换。")
+                        return
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let same = multiLocalController(root: root) == identity
+                        DispatchQueue.main.async {
+                            guard self.activeToken == token else { return }
+                            guard same, self.allowed(token, scheduled: false) else {
+                                self.abort(token, "控制器已变化，本次巡检切换已跳过。")
+                                return
+                            }
+                            if profile.names.contains(where: { multiBytesEqual($0, liveNow) }) {
+                                self.lastUndoSwitchChoice = MultiPickerChoice(profile: profile, node: liveNow)
+                                self.lastUndoTargetNodeName = nodeName
+                            }
+                            self.applying = true
+                            let authorization = MultiSwitchAuthorization(); self.switchAuthorization = authorization
+                            self.updateControls()
+                            coordinator.apply(group: groupName, authorization: {
+                                authorization.permits() && multiLocalController(root: root) == identity &&
+                                    multiProfileSnapshotMatches(root: root, profile: profile) && authorization.permits()
+                            }) { outcome in
+                                guard self.activeToken == token else { return }
+                                switch outcome {
+                                case .switched:
+                                    let nowEpoch = Date().timeIntervalSince1970
+                                    self.lastAutopilotSwitchAt = nowEpoch
+                                    if isFailover { self.lastFailoverSwitchAt = nowEpoch }
+                                    self.dockConfirmedUntil = Date().addingTimeInterval(2.6)
+                                    self.patrolLastSummaryText = isFailover ? "已秒切至 \(nodeName)" : "已切优至 \(nodeName)"
+                                    self.abort(token, reasonSummary)
+                                    self.refreshGroups(true)
+                                case .confirmedNoOp:
+                                    self.patrolLastSummaryText = "当前已是最优"
+                                    self.abort(token, "策略组本已选择目标节点 ‘\(nodeName)’。")
+                                    self.refreshGroups(true)
+                                case .outcomeUnknown:
+                                    self.lastUndoSwitchChoice = nil; self.lastUndoTargetNodeName = nil
+                                    self.disarm(); self.disarmPatrol(); self.switchOutcomeUnknown = true
+                                    self.pendingWinner = nil; self.pendingManual = nil
+                                    self.autoSwitch.state = .off; self.patrolAutoSwitch.state = .off
+                                    let errMsg = "切换结果未知：PUT 可能已发生。巡检托管已停止，本次运行不再尝试切换；请在 Verge 核对，切勿重试。"
+                                    self.showWarning("切换结果未知", errMsg)
+                                    self.abort(token, errMsg)
+                                case .manualProfileRequired, .notAttempted:
+                                    self.abort(token, "巡检自动切换暂缓（环境或策略组变化），巡检继续运行。")
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

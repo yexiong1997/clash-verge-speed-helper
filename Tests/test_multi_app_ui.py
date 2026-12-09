@@ -1043,7 +1043,7 @@ class MultiAppHeadlessTests(unittest.TestCase):
         self.assertGreater(out["nodeSortedDesc"].index("Alpha"), out["nodeSortedDesc"].index("Bravo"))
         self.assertGreater(out["nodeSortedDesc"].index("Bravo"), out["nodeSortedDesc"].index("same"))
         self.assertEqual(out["clearedRanked"], list(range(8)))
-        self.assertEqual(out["cap10Count"], 10)
+        self.assertEqual(out["cap10Count"], 6)
         self.assertEqual(out["under10Count"], 4)
         self.assertTrue(out["stage2RejectsEmpty"])
         self.assertTrue(out["stage2RejectsDupJob"])
