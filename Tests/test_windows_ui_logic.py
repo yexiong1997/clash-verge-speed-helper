@@ -1211,6 +1211,46 @@ process.stdin.on('end', () => {
         rt_calls = [c["value"] for c in value["calls"] if c["fn"] == "retest_node"]
         self.assertEqual(rt_calls, [{"uid": "p", "name": "node", "auto_switch": False, "group": ""}])
 
+    def test_region_filter_probe_ranking_and_autopilot_log_markup(self):
+        html = (ROOT / "Windows/ui/index.html").read_text(encoding="utf-8")
+        css = (ROOT / "Windows/ui/styles.css").read_text(encoding="utf-8")
+        self.assertIn('id="region-strip"', html)
+        self.assertIn('id="probe-btn"', html)
+        self.assertIn('id="funnel-stepper"', html)
+        self.assertIn('id="patrol-pop-log"', html)
+        self.assertIn(".region-chip.active", css)
+        self.assertIn(".score-alive", css)
+        rows = [
+            {"uid": "p1", "profile": "SubA", "name": "SG-Dead", "region": "SG", "state": "不可用",
+             "eligible": True, "score": None, "speed": None, "latency": None, "jitter": None, "successes": None,
+             "probe_alive": False, "probe_latency": 0, "selected": True},
+            {"uid": "p1", "profile": "SubA", "name": "US-Slow", "region": "US", "state": "存活",
+             "eligible": True, "score": None, "speed": None, "latency": None, "jitter": None, "successes": None,
+             "probe_alive": True, "probe_latency": 180.0, "selected": True},
+            {"uid": "p1", "profile": "SubA", "name": "HK-Fast", "region": "HK", "state": "存活",
+             "eligible": True, "score": None, "speed": None, "latency": None, "jitter": None, "successes": None,
+             "probe_alive": True, "probe_latency": 28.0, "selected": True},
+        ]
+        profiles = [{"uid": "p1", "selected": True}]
+        ranked = json.loads(subprocess.run(
+            [NODE, "-e", DRIVER, str(ROOT / "Windows/ui/row_model.js")],
+            input=json.dumps({"rows": rows, "profiles": profiles, "options": {}}).encode(),
+            capture_output=True, timeout=5, check=True,
+        ).stdout)
+        self.assertEqual(ranked, ["HK-Fast", "US-Slow", "SG-Dead"])
+        only_hk = json.loads(subprocess.run(
+            [NODE, "-e", DRIVER, str(ROOT / "Windows/ui/row_model.js")],
+            input=json.dumps({"rows": rows, "profiles": profiles, "options": {"region": "HK"}}).encode(),
+            capture_output=True, timeout=5, check=True,
+        ).stdout)
+        self.assertEqual(only_hk, ["HK-Fast"])
+        only_valid = json.loads(subprocess.run(
+            [NODE, "-e", DRIVER, str(ROOT / "Windows/ui/row_model.js")],
+            input=json.dumps({"rows": rows, "profiles": profiles, "options": {"status": "valid"}}).encode(),
+            capture_output=True, timeout=5, check=True,
+        ).stdout)
+        self.assertEqual(only_valid, ["HK-Fast", "US-Slow"])
+
 
 if __name__ == "__main__":
     unittest.main()

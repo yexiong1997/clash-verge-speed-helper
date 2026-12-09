@@ -327,3 +327,257 @@ class MultiBatchRunner:
                     handle.Close()
                 except Exception:
                     pass
+
+
+@dataclass(frozen=True)
+class ProbeOutcome:
+    node_name: str
+    node_type: str
+    head_attempts: int
+    head_successes: int
+    latency_ms: float
+    jitter_ms: float
+    alive: bool
+
+
+@dataclass(frozen=True)
+class ProbeProfileJob:
+    uid: str
+    yaml: bytes
+    allowed_names: frozenset
+    latency_timeout: str = "2s"
+    server_url: str = "https://speed.cloudflare.com/__down?bytes=0"
+
+
+def _parse_probe_line(raw_line):
+    if not raw_line or len(raw_line) > 4096:
+        return None
+    try:
+        data = json.loads(raw_line.decode("utf-8", "strict"))
+    except Exception:
+        return None
+    if type(data) is not dict or data.get("version") != 1 or data.get("mode") != "probe":
+        return None
+    node_name = data.get("node_name")
+    node_type = data.get("node_type")
+    attempts = data.get("head_attempts")
+    successes = data.get("head_successes")
+    latency = data.get("latency_ms")
+    jitter = data.get("jitter_ms")
+    alive = data.get("alive")
+    if not isinstance(node_name, str) or not node_name or not isinstance(node_type, str) or not node_type:
+        return None
+    if type(attempts) is not int or type(successes) is not int or attempts <= 0 or not (0 <= successes <= attempts):
+        return None
+    if type(latency) not in (int, float) or isinstance(latency, bool) or not math.isfinite(latency) or latency < 0:
+        return None
+    if type(jitter) not in (int, float) or isinstance(jitter, bool) or not math.isfinite(jitter) or jitter < 0:
+        return None
+    if type(alive) is not bool:
+        return None
+    return ProbeOutcome(
+        node_name=node_name,
+        node_type=node_type,
+        head_attempts=attempts,
+        head_successes=successes,
+        latency_ms=float(latency),
+        jitter_ms=float(jitter),
+        alive=alive,
+    )
+
+
+class BatchProbeRunner:
+    """Single-process NDJSON `-batch-v1 -batch-mode probe` runner for 0-byte latency scanning."""
+
+    def __init__(self, executable, jobs, parallel=24, watchdog=60):
+        self.executable = str(executable)
+        self.jobs = tuple(jobs)
+        self.parallel = min(32, max(1, int(parallel)))
+        self.watchdog = min(600, max(1.0, float(watchdog)))
+        self.cancelled = threading.Event()
+        self._lock = threading.Lock()
+        self._jobs = set()
+
+    def cancel(self):
+        self.cancelled.set()
+        with self._lock:
+            for handle in self._jobs:
+                try:
+                    win32job.TerminateJobObject(handle, 1)
+                except Exception:
+                    pass
+
+    def run(self, on_node):
+        had_failure = False
+        for job in self.jobs:
+            if self.cancelled.is_set():
+                break
+            if not self._run_profile(job, on_node):
+                had_failure = True
+        return self.cancelled.is_set(), had_failure
+
+    def _run_profile(self, job, on_node):
+        if self.cancelled.is_set() or not job.yaml or not job.allowed_names:
+            return False
+        handles = []
+        process = None
+        main_thread = None
+        job_handle = None
+        assigned = False
+        threads = []
+        input_ok = [True]
+        try:
+            job_handle = win32job.CreateJobObject(None, "")
+            limits = win32job.QueryInformationJobObject(job_handle, win32job.JobObjectExtendedLimitInformation)
+            limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            win32job.SetInformationJobObject(job_handle, win32job.JobObjectExtendedLimitInformation, limits)
+            args = [
+                self.executable, "-c", "-",
+                "-batch-v1", "-batch-mode", "probe",
+                "-batch-parallel", str(self.parallel),
+                "-server-url", job.server_url,
+                "-max-latency", job.latency_timeout,
+                "-rename=false",
+            ]
+            with _SPAWN_LOCK:
+                child_handles = []
+                try:
+                    stdin_r, stdin_w = _pipe()
+                    handles.extend((stdin_r, stdin_w))
+                    child_handles.append(stdin_r)
+                    stdout_r, stdout_w = _pipe()
+                    handles.extend((stdout_r, stdout_w))
+                    child_handles.append(stdout_w)
+                    stderr_r, stderr_w = _pipe()
+                    handles.extend((stderr_r, stderr_w))
+                    child_handles.append(stderr_w)
+                    for handle in (stdin_w, stdout_r, stderr_r):
+                        win32api.SetHandleInformation(handle, win32con.HANDLE_FLAG_INHERIT, 0)
+                    startup = subprocess.STARTUPINFO()
+                    startup.dwFlags |= win32con.STARTF_USESTDHANDLES
+                    startup.hStdInput, startup.hStdOutput, startup.hStdError = map(int, child_handles)
+                    startup.lpAttributeList = {"handle_list": list(map(int, child_handles))}
+                    process, main_thread, _pid, _tid = _winapi.CreateProcess(
+                        self.executable, subprocess.list2cmdline(args), None, None, True,
+                        win32con.CREATE_NO_WINDOW | win32con.CREATE_SUSPENDED | _EXTENDED_STARTUPINFO_PRESENT,
+                        None, None, startup)
+                finally:
+                    close_failed = False
+                    for handle in child_handles:
+                        try:
+                            handle.Close()
+                        except Exception:
+                            close_failed = True
+                    if close_failed:
+                        raise OSError("could not close child pipe handles")
+            try:
+                win32job.AssignProcessToJobObject(job_handle, process)
+                assigned = True
+                with self._lock:
+                    self._jobs.add(job_handle)
+                    if self.cancelled.is_set():
+                        win32job.TerminateJobObject(job_handle, 1)
+                    else:
+                        win32process.ResumeThread(main_thread)
+            finally:
+                win32api.CloseHandle(main_thread)
+                main_thread = None
+            stdin_file, stdout_file, stderr_file = (
+                _stream(stdin_w, os.O_WRONLY),
+                _stream(stdout_r, os.O_RDONLY),
+                _stream(stderr_r, os.O_RDONLY),
+            )
+
+            def write_input():
+                try:
+                    with stdin_file:
+                        remaining = memoryview(job.yaml)
+                        while remaining:
+                            written = stdin_file.write(remaining)
+                            if not written:
+                                raise OSError("probe input failed")
+                            remaining = remaining[written:]
+                except Exception:
+                    input_ok[0] = False
+
+            def drain_stdout():
+                buf = bytearray()
+                discard_line = False
+                try:
+                    with stdout_file:
+                        while True:
+                            chunk = stdout_file.read(4096)
+                            if not chunk:
+                                break
+                            for part in chunk.splitlines(keepends=True):
+                                ends_line = part.endswith(b"\n")
+                                if discard_line:
+                                    if ends_line:
+                                        discard_line = False
+                                    continue
+                                if len(buf) + len(part) > 4096:
+                                    buf.clear()
+                                    if not ends_line:
+                                        discard_line = True
+                                    continue
+                                buf.extend(part)
+                                if ends_line:
+                                    line = bytes(buf).rstrip(b"\r\n")
+                                    buf.clear()
+                                    outcome = _parse_probe_line(line)
+                                    if outcome is not None and outcome.node_name in job.allowed_names and not self.cancelled.is_set():
+                                        try:
+                                            on_node(job.uid, outcome)
+                                        except Exception:
+                                            pass
+                except Exception:
+                    pass
+
+            def drain_stderr():
+                try:
+                    with stderr_file:
+                        while stderr_file.read(65536):
+                            pass
+                except Exception:
+                    pass
+
+            threads = [
+                threading.Thread(target=write_input, daemon=True),
+                threading.Thread(target=drain_stdout, daemon=True),
+                threading.Thread(target=drain_stderr, daemon=True),
+            ]
+            for thread in threads:
+                thread.start()
+            deadline = time.monotonic() + self.watchdog
+            while win32event.WaitForSingleObject(process, 50) != win32event.WAIT_OBJECT_0:
+                if self.cancelled.is_set() or time.monotonic() >= deadline:
+                    win32job.TerminateJobObject(job_handle, 1)
+                    win32event.WaitForSingleObject(process, 3000)
+                    return False
+            for thread in threads:
+                thread.join(3)
+            if self.cancelled.is_set() or any(t.is_alive() for t in threads):
+                win32job.TerminateJobObject(job_handle, 1)
+                return False
+            return win32process.GetExitCodeProcess(process) == 0 and input_ok[0]
+        except Exception:
+            if process is not None and not assigned:
+                try:
+                    win32process.TerminateProcess(process, 1)
+                except Exception:
+                    pass
+            return False
+        finally:
+            if main_thread is not None:
+                win32api.CloseHandle(main_thread)
+            if job_handle is not None:
+                with self._lock:
+                    self._jobs.discard(job_handle)
+                job_handle.Close()
+            if process is not None:
+                win32api.CloseHandle(process)
+            for handle in handles:
+                try:
+                    handle.Close()
+                except Exception:
+                    pass

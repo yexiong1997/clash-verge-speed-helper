@@ -100,6 +100,13 @@
           <button id="clear-history" class="danger quiet">清空记录</button>
         </div>
       </div>
+      <div id="region-strip" class="region-strip" hidden>
+        <div id="region-chips" class="region-chips" role="group" aria-label="地区快捷筛选"></div>
+        <div class="region-strip-right">
+          <span id="funnel-stepper" class="funnel-stepper" hidden></span>
+          <button type="button" id="probe-btn" class="probe-btn" title="0 流量高并发探活所有勾选节点（不下载测试文件），约 2 秒排清死节点并测出延迟与抖动">⚡ 秒测延迟</button>
+        </div>
+      </div>
       <div id="table-scroll" class="table-scroll">
         <table>
           <thead id="live-thead"><tr><th scope="col">测速</th><th scope="col">#</th><th scope="col"><button class="sort" data-sort="profile">订阅</button></th><th scope="col"><button class="sort" data-sort="name">节点名称</button></th><th scope="col"><button class="sort" data-sort="node_type">协议</button></th><th scope="col" class="num"><button class="sort" data-sort="speed">验证吞吐</button></th><th scope="col" class="num"><button class="sort" data-sort="latency">延迟</button></th><th scope="col" class="num"><button class="sort" data-sort="loss">丢包率</button></th><th scope="col" class="num"><button class="sort" data-sort="jitter">抖动</button></th><th scope="col" class="num" aria-sort="descending"><button class="sort" data-sort="score">综合评分</button></th></tr></thead>
@@ -134,6 +141,10 @@
     </div>
     <div id="patrol-pop-sub" class="patrol-pop-sub"></div>
     <ul id="patrol-pop-list" class="patrol-pop-list"></ul>
+    <div id="patrol-pop-log-wrap" class="patrol-pop-log-wrap">
+      <div class="patrol-pop-log-title">最近托管动态</div>
+      <ul id="patrol-pop-log" class="patrol-pop-log"></ul>
+    </div>
   </div>
   <div id="confirm-dialog" class="confirm-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message" hidden>
     <div class="confirm-card card">

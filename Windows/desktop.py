@@ -11,7 +11,7 @@ import threading
 import time
 import win32clipboard
 
-from .batch import Job, MultiBatchRunner
+from .batch import BatchProbeRunner, Job, MultiBatchRunner, ProbeProfileJob
 from .controller import (AssistedSwitch, ControllerError, PipeController, ProbeError, ProxyGroup,
                          SwitchLatch, read_settings, read_tun_enabled)
 from .profile_registry import ProfileError, default_root, load_registry, revalidate, snapshot_profile
@@ -28,8 +28,10 @@ from .runtime_broker import (
 )
 from .schedule import TestSchedule
 from .settings import AppSettingsStore, SettingsSecurityError
-from .telemetry_history import (TelemetryHealthEvent, TelemetryHistoryStore,
-                                TelemetrySampleRecord, WINDOW_SPECS)
+from .telemetry_history import (TelemetryAutopilotEvent, TelemetryAutopilotEventLog,
+                                TelemetryHealthEvent, TelemetryHistoryStore,
+                                TelemetrySampleRecord, WINDOW_SPECS,
+                                telemetry_classify_node_region)
 
 _METADATA = (
     "剩余流量", "已用流量", "到期", "流量重置", "重置时间", "距离下次重置", "下次重置",
@@ -63,10 +65,18 @@ class Row:
     stage1_score: object = None
     node_type: str = ""
     samples: list = field(default_factory=list)
+    probe_latency_ms: object = None
+    probe_jitter_ms: object = None
+    probe_head_attempts: object = None
+    probe_head_successes: object = None
+    probe_alive: object = None
+    probe_node_type: str = ""
     eligible: bool = field(init=False)
+    region: str = field(init=False)
 
     def __post_init__(self):
         self.eligible = _eligible_name(self.name)
+        self.region = telemetry_classify_node_region(self.name)
 
 
 def _registry_signature(registry):
@@ -119,9 +129,13 @@ class Desktop:
         self.undo = None
         self.status = "请刷新订阅源"
         self.running = False
+        self.probing = False
         self.funnel_stage = None
+        self.funnel_used_stage0 = False
         self.refreshing = False
         self.runner = None
+        self.probe_runner = None
+        self.autopilot_log = TelemetryAutopilotEventLog(capacity=20)
         self.generation = 0
         self.score_revision = 0
         self.live_progress = {}
@@ -296,13 +310,19 @@ class Desktop:
                 rows.append({"uid": row.uid, "profile": row.profile, "name": row.name,
                              "selected": row.selected, "state": row.state,
                              "eligible": row.eligible,
-                             "node_type": row.node_type or (m.node_type if m else ""),
+                             "region": row.region,
+                             "node_type": row.node_type or (m.node_type if m else "") or row.probe_node_type,
                              "score": m.score if m else None,
                              "stage1_score": row.stage1_score,
                              "speed": m.download_bytes_per_second if m else None,
                              "latency": m.latency_ms if m else None,
                              "jitter": m.jitter_ms if m else None,
                              "successes": m.head_successes if m else None,
+                             "probe_latency": row.probe_latency_ms,
+                             "probe_jitter": row.probe_jitter_ms,
+                             "probe_alive": row.probe_alive,
+                             "probe_attempts": row.probe_head_attempts,
+                             "probe_successes": row.probe_head_successes,
                              "samples": list(row.samples) if row.samples else [],
                              "live": dict(live) if live else None,
                              "recently_scored": ident in self.recently_scored,
@@ -316,6 +336,8 @@ class Desktop:
                     "suggested_group": self.suggested_group,
                     "undo": undo,
                     "funnel_stage": self.funnel_stage,
+                    "funnel_used_stage0": self.funnel_used_stage0,
+                    "probing": self.probing,
                     "score_revision": self.score_revision,
                     "tun_enabled": self.tun_enabled,
                     "running": self.running or self.refreshing, "schedule_minutes": schedule_minutes,
@@ -337,6 +359,7 @@ class Desktop:
                         "text": self.health_probe_status,
                         "level": self.health_probe_level,
                     },
+                    "autopilot_events": self.autopilot_log.to_dicts(),
                     "minimize_to_tray": self.minimize_to_tray,
                     "window_visible": self.window_visible,
                     "preferences": dict(self.preferences),
@@ -600,15 +623,25 @@ class Desktop:
                         self.selected_profiles = {current.uid} if current is not None else set()
                     else:
                         self.selected_profiles = set()
+                has_real_in_selected = any(
+                    r.uid in self.selected_profiles and r.eligible for r in rows
+                )
+                skipped_meta = 0
                 for row in rows:
-                    row.selected = row.uid in self.selected_profiles
+                    if row.uid in self.selected_profiles:
+                        row.selected = row.eligible if has_real_in_selected else True
+                        if has_real_in_selected and not row.eligible:
+                            skipped_meta += 1
+                    else:
+                        row.selected = False
                 self.tun_enabled = tun_enabled
+                meta_suffix = f"（已自动跳过 {skipped_meta} 个信息项）" if skipped_meta else ""
                 if not registry.profiles:
                     self.status = "没有可用的本地订阅"
                 elif skipped:
-                    self.status = f"已加载 {len(snapshots)} 个订阅、{len(rows)} 个节点（已跳过 {skipped} 个不兼容订阅）"
+                    self.status = f"已加载 {len(snapshots)} 个订阅、{len(rows)} 个节点（已跳过 {skipped} 个不兼容订阅）{meta_suffix}"
                 else:
-                    self.status = f"已加载 {len(snapshots)} 个订阅、{len(rows)} 个节点"
+                    self.status = f"已加载 {len(snapshots)} 个订阅、{len(rows)} 个节点{meta_suffix}"
                 if pending:
                     uid, node, measurement, old_registry, old_snapshots = pending
                     same = (_registry_signature(registry) == _registry_signature(old_registry) and
@@ -1362,6 +1395,108 @@ class Desktop:
                 self.status = message
             return {"ok": False, "error": message}
 
+    def _build_probe_jobs_locked(self, target_rows):
+        by_uid = {}
+        for row in target_rows:
+            if row.uid in self.snapshots:
+                by_uid.setdefault(row.uid, set()).add(row.name)
+        jobs = []
+        for uid, names in by_uid.items():
+            snap = self.snapshots.get(uid)
+            if snap and names:
+                jobs.append(ProbeProfileJob(uid=uid, yaml=snap.data, allowed_names=frozenset(names)))
+        return jobs
+
+    def probe_nodes(self, value=None):
+        with self.lock:
+            if self.closed.is_set() or self.running or self.refreshing or self._switching_count > 0:
+                return {"ok": False, "error": "测速或刷新进行中"}
+            if not self.registry or not self.snapshots or not self.executable.is_file():
+                return {"ok": False, "error": "请先刷新并加载有效订阅"}
+            targets = [r for r in self.rows if r.uid in self.selected_profiles and r.selected]
+            if not targets:
+                targets = [r for r in self.rows if r.uid in self.selected_profiles and r.eligible]
+            if not targets:
+                return {"ok": False, "error": "请先选择要探活的节点"}
+            probe_jobs = self._build_probe_jobs_locked(targets)
+            if not probe_jobs:
+                return {"ok": False, "error": "没有可探测的节点"}
+            self.generation += 1
+            generation = self.generation
+            self.running = True
+            self.probing = True
+            self.funnel_stage = None
+            self.funnel_used_stage0 = False
+            self.run_targets = {(r.uid, r.name) for r in targets}
+            self.run_total = len(targets)
+            self.run_done = 0
+            for r in targets:
+                r.probe_alive = None
+                r.probe_latency_ms = None
+                r.probe_jitter_ms = None
+                r.probe_head_attempts = None
+                r.probe_head_successes = None
+                r.probe_node_type = ""
+                if r.measurement is None:
+                    r.state = "探活中"
+            self.status = f"⚡ 正在 0 流量高并发秒测 {len(targets)} 个节点的延迟与连通性…"
+            runner = BatchProbeRunner(self.executable, probe_jobs, parallel=24)
+            self.probe_runner = runner
+        self._notify_tray()
+
+        def worker():
+            alive_count = [0]
+
+            def on_node(uid, outcome):
+                with self.lock:
+                    if generation != self.generation or self.closed.is_set():
+                        return
+                    self.run_done += 1
+                    if outcome.alive:
+                        alive_count[0] += 1
+                    row = next((r for r in self.rows if r.uid == uid and r.name == outcome.node_name), None)
+                    if row is not None:
+                        row.probe_latency_ms = outcome.latency_ms
+                        row.probe_jitter_ms = outcome.jitter_ms
+                        row.probe_head_attempts = outcome.head_attempts
+                        row.probe_head_successes = outcome.head_successes
+                        row.probe_alive = outcome.alive
+                        row.probe_node_type = outcome.node_type
+                        if not row.node_type:
+                            row.node_type = outcome.node_type
+                        if row.measurement is None:
+                            row.state = "存活" if outcome.alive else "不可用"
+                    self.status = f"⚡ 0流量秒扫：已完成 {self.run_done}/{self.run_total}（存活 {alive_count[0]}）"
+
+            try:
+                was_cancelled, _had_fail = runner.run(on_node)
+            except Exception:
+                was_cancelled = runner.cancelled.is_set()
+            with self.lock:
+                if generation == self.generation:
+                    for r in self.rows:
+                        if r.state == "探活中":
+                            r.state = "已取消" if was_cancelled else "不可用"
+                            if not was_cancelled and r.probe_alive is None:
+                                r.probe_alive = False
+                    self.probe_runner = None
+                    self.probing = False
+                    self.running = False
+                    self.score_revision += 1
+                    if was_cancelled:
+                        self.status = f"⚡ 秒测延迟已停止（已扫 {self.run_done}/{self.run_total}，存活 {alive_count[0]}）"
+                    else:
+                        self.autopilot_log.append(TelemetryAutopilotEvent(
+                            timestamp=time.time(),
+                            kind="probe",
+                            summary=f"0流量秒测延迟：扫描 {self.run_total} 节点，存活 {alive_count[0]} 个",
+                        ))
+                        self.status = f"⚡ 0流量秒扫完成：{alive_count[0]}/{self.run_total} 节点存活（未消耗下载流量）"
+            self._notify_tray()
+
+        threading.Thread(target=worker, daemon=True, name="batch-probe").start()
+        return {"ok": True}
+
     def start_funnel(self, value):
         token = None
         try:
@@ -1390,6 +1525,44 @@ class Desktop:
                     token = None
                     raise ValueError("已有测速任务进行中")
                 self._invalidate()
+                eligible_chosen = [r for r in chosen if r.eligible]
+                if len(eligible_chosen) > 18:
+                    probe_jobs = self._build_probe_jobs_locked(eligible_chosen)
+                    if probe_jobs:
+                        generation = self.generation
+                        self.running = True
+                        self.probing = True
+                        self.funnel_stage = 0
+                        self.funnel_used_stage0 = True
+                        self.run_targets = {(r.uid, r.name) for r in eligible_chosen}
+                        self.run_total = len(eligible_chosen)
+                        self.run_done = 0
+                        target_keys = set(self.run_targets)
+                        for r in self.rows:
+                            r.measurement = None
+                            r.stage1_score = None
+                            if (r.uid, r.name) in target_keys:
+                                r.probe_alive = None
+                                r.probe_latency_ms = None
+                                r.probe_jitter_ms = None
+                                r.probe_head_attempts = None
+                                r.probe_head_successes = None
+                                r.probe_node_type = ""
+                                r.state = "探活中"
+                            else:
+                                r.state = "未勾选"
+                        self.status = f"① 正在 0 流量秒扫 {len(eligible_chosen)} 个节点，筛出前 18 低延迟节点进入海选…"
+                        runner = BatchProbeRunner(self.executable, probe_jobs, parallel=24)
+                        self.probe_runner = runner
+                        threading.Thread(
+                            target=self._run_funnel_stage0,
+                            args=(runner, options, token, chosen, eligible_chosen, snapshots, capture, generation),
+                            daemon=True,
+                            name="funnel-stage0-probe",
+                        ).start()
+                        self._notify_tray()
+                        return {"ok": True}
+                self.funnel_used_stage0 = False
                 self._start_validated_launch(options, token, False, chosen, snapshots, capture,
                                              run_kind="normal", source="funnel_s1")
             return {"ok": True}
@@ -1399,6 +1572,85 @@ class Desktop:
                     self.schedule.finish(token)
             message = str(exc) if str(exc) and isinstance(exc, ValueError) else "测速参数无效"
             return {"ok": False, "error": message}
+
+    def _run_funnel_stage0(self, runner, options, token, original_chosen, eligible_chosen, snapshots, capture, generation):
+        alive_count = [0]
+        target_keys = {(r.uid, r.name) for r in eligible_chosen}
+
+        def on_node(uid, outcome):
+            with self.lock:
+                if generation != self.generation or self.closed.is_set():
+                    return
+                self.run_done += 1
+                if outcome.alive:
+                    alive_count[0] += 1
+                row = next((r for r in self.rows if r.uid == uid and r.name == outcome.node_name), None)
+                if row is not None:
+                    row.probe_latency_ms = outcome.latency_ms
+                    row.probe_jitter_ms = outcome.jitter_ms
+                    row.probe_head_attempts = outcome.head_attempts
+                    row.probe_head_successes = outcome.head_successes
+                    row.probe_alive = outcome.alive
+                    row.probe_node_type = outcome.node_type
+                    if not row.node_type:
+                        row.node_type = outcome.node_type
+                    row.state = "存活" if outcome.alive else "秒扫不可用"
+                self.status = f"① 0流量秒扫：{self.run_done}/{self.run_total}（存活 {alive_count[0]}）"
+
+        try:
+            was_cancelled, had_failure = runner.run(on_node)
+        except Exception:
+            was_cancelled, had_failure = runner.cancelled.is_set(), True
+
+        with self.lock:
+            self.probe_runner = None
+            self.probing = False
+            if generation != self.generation or self.closed.is_set() or was_cancelled:
+                for r in self.rows:
+                    if r.state == "探活中":
+                        r.state = "已取消"
+                self.running = False
+                self.funnel_stage = None
+                self.funnel_used_stage0 = False
+                self.schedule.finish(token)
+                self.status = "智能漏斗已在秒扫阶段停止"
+                self._notify_tray()
+                return
+            for r in self.rows:
+                if r.state == "探活中":
+                    r.probe_alive = False
+                    r.state = "秒扫不可用"
+            alive_rows = [
+                r for r in self.rows
+                if (r.uid, r.name) in target_keys and r.probe_alive is True and r.probe_latency_ms is not None
+            ]
+            alive_rows.sort(key=lambda r: r.probe_latency_ms)
+            if not alive_rows:
+                if had_failure:
+                    self.funnel_used_stage0 = False
+                    self.running = False
+                    self._start_validated_launch(
+                        options, token, False, original_chosen, snapshots, capture,
+                        run_kind="normal", source="funnel_s1",
+                    )
+                    return
+                self.running = False
+                self.funnel_stage = None
+                self.funnel_used_stage0 = False
+                self.schedule.finish(token)
+                self.status = "① 0流量秒扫未发现存活节点，已跳过下载测速（节省全部流量）"
+                self._notify_tray()
+                return
+            promoted = alive_rows[:18]
+            promoted_keys = {(r.uid, r.name) for r in promoted}
+            for r in self.rows:
+                if (r.uid, r.name) in target_keys and (r.uid, r.name) not in promoted_keys and r.probe_alive is True:
+                    r.state = "秒扫未晋级"
+            self.running = False
+            self._start_validated_launch(
+                options, token, False, promoted, snapshots, capture,
+                run_kind="normal", source="funnel_s1",
+            )
 
     @staticmethod
     def _invoke_runner(runner, on_result, on_progress):
@@ -1688,6 +1940,8 @@ class Desktop:
 
     def stop(self):
         with self.lock:
+            if self.probe_runner:
+                self.probe_runner.cancel()
             if self.runner:
                 self.runner.cancel()
             self._invalidate()
@@ -1805,6 +2059,7 @@ class Desktop:
                     "uid": s.profile_uid,
                     "profile": profile_names.get(s.profile_uid, s.profile_name),
                     "name": s.node_name,
+                    "region": telemetry_classify_node_region(s.node_name),
                     "node_type": s.node_type,
                     "long_term_score": s.long_term_score,
                     "base_score": s.base_score,
@@ -2119,6 +2374,12 @@ class Desktop:
                         with self.lock:
                             self.health_probe_status = "● 多节点超时，疑似本地断网暂缓秒切"
                             self.health_probe_level = "warn"
+                            self.autopilot_log.append(TelemetryAutopilotEvent(
+                                timestamp=time.time(),
+                                kind="offline_guard",
+                                summary="断网保护暂缓：同订阅备选连续超时，跳过跨订阅秒切",
+                                node_name=failing_node,
+                            ))
                         return
                     self._execute_autopilot_switch(
                         cand_uid,
@@ -2145,6 +2406,12 @@ class Desktop:
                 with self.lock:
                     self.health_probe_status = "● 备选均超时，疑似断网暂缓切换"
                     self.health_probe_level = "warn"
+                    self.autopilot_log.append(TelemetryAutopilotEvent(
+                        timestamp=time.time(),
+                        kind="offline_guard",
+                        summary=f"断网保护暂缓：原节点 {failing_node} 与备选均超时",
+                        node_name=failing_node,
+                    ))
         finally:
             with self.lock:
                 self._failover_inflight = False
@@ -2189,6 +2456,12 @@ class Desktop:
                         self._last_autopilot_switch_at = now_ts
                         if is_failover:
                             self._last_failover_switch_at = now_ts
+                        self.autopilot_log.append(TelemetryAutopilotEvent(
+                            timestamp=now_ts,
+                            kind="failover" if is_failover else "switch",
+                            summary=reason_summary,
+                            node_name=target_node,
+                        ))
                         self.patrol_last_summary = f"已秒切至 {target_node}" if is_failover else f"已切优至 {target_node}"
                         self.status = reason_summary
                         self.score_revision += 1
@@ -2237,6 +2510,12 @@ class Desktop:
                             {"name": g["name"], "now": target_node if g["name"] == group_name else g["now"]}
                             for g in self.groups
                         ]
+                        self.autopilot_log.append(TelemetryAutopilotEvent(
+                            timestamp=now_ts,
+                            kind="failover" if is_failover else "switch",
+                            summary=reason_summary,
+                            node_name=target_node,
+                        ))
                         self.patrol_last_summary = f"已秒切至 {target_node}" if is_failover else f"已切优至 {target_node}"
                         self.status = reason_summary
                         self.score_revision += 1

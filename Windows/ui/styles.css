@@ -737,6 +737,34 @@ tr.is-rank-1 .hist-rank-text{color:var(--accent)}
 .patrol-pop-close{width:24px;height:24px;padding:0;border-radius:5px;display:grid;place-items:center;font-size:15px}
 .patrol-pop-sub{font-size:12px;color:var(--text-sec);margin-bottom:8px;font-variant-numeric:tabular-nums}
 .patrol-pop-list{margin:0;padding-left:16px;display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-sec)}
+.patrol-pop-log-wrap{margin-top:10px;padding-top:8px;border-top:1px solid var(--border-subtle)}
+.patrol-pop-log-title{font-size:11.5px;font-weight:650;color:var(--accent);margin-bottom:4px}
+.patrol-pop-log{margin:0;padding-left:0;list-style:none;display:flex;flex-direction:column;gap:3px;font-size:11px;font-variant-numeric:tabular-nums;color:var(--text-muted)}
+.patrol-pop-log li.ev-failover{color:var(--danger)}
+.patrol-pop-log li.ev-offline_guard{color:var(--warn)}
+
+/* Region Quick-Filter & Instant Probe Strip */
+.region-strip{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:4px 12px 6px;border-bottom:1px solid var(--border-subtle);
+  background:var(--surface);flex-wrap:wrap;
+}
+.region-chips{display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-width:0}
+.region-chip{
+  height:22px;padding:0 8px;border-radius:11px;font-size:11px;font-weight:550;
+  border:1px solid var(--border-subtle);background:transparent;color:var(--text-sec);
+  cursor:pointer;font-variant-numeric:tabular-nums;
+}
+.region-chip:hover{background:var(--selected-bg);color:var(--text)}
+.region-chip.active{background:var(--selected-bg);border-color:var(--selected-border);color:var(--accent);font-weight:650}
+.region-strip-right{display:flex;align-items:center;gap:8px;margin-left:auto;flex-shrink:0}
+.funnel-stepper{font-size:11px;font-weight:650;color:var(--accent);font-variant-numeric:tabular-nums}
+.probe-btn{
+  height:24px;padding:0 9px;border-radius:6px;font-size:11.5px;font-weight:600;
+  border:1px solid var(--border);background:var(--bar);color:var(--text);cursor:pointer;
+}
+.probe-btn:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.score-alive{color:var(--ok);font-weight:600}
 
 /* In-Page Confirm Dialog */
 .confirm-backdrop{

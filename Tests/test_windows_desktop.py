@@ -97,7 +97,7 @@ class DesktopTests(unittest.TestCase):
         public_names = {name for name in dir(bridge) if not name.startswith("_")}
         self.assertEqual(public_names, {
             "get_state", "refresh", "set_selection", "start", "retest_node",
-            "start_funnel", "stop", "refresh_groups", "switch_manual",
+            "start_funnel", "probe_nodes", "stop", "refresh_groups", "switch_manual",
             "undo_switch", "continue_pending", "set_schedule", "set_patrol",
             "get_history", "clear_history", "export_tsv", "copy_node_name",
             "copy_node_summary", "probe_active_node", "save_preferences",

@@ -3,6 +3,17 @@ const $ = id => document.getElementById(id);
 let state = {profiles: [], rows: [], groups: [], running: false, status: "准备就绪"};
 let active = null, busy = false, sortColumn = "score", sortAscending = false, groupToRestore = null, lastSelectedGroup = "";
 let viewMode = "live", historyWindow = "7d", historySelectedOnly = false, historySortColumn = "rank", historySortAscending = false;
+let activeRegionFilter = "all", historyRegionFilter = "all", lastRegionChipSig = "";
+const REGION_ORDER = ["HK", "JP", "SG", "US", "TW", "KR", "EU"];
+const REGION_CHIP_LABELS = {
+  HK: "🇭🇰 香港",
+  JP: "🇯🇵 日本",
+  SG: "🇸🇬 新加坡",
+  US: "🇺🇸 美国",
+  TW: "🇹🇼 台湾",
+  KR: "🇰🇷 韩国",
+  EU: "🇪🇺 欧洲",
+};
 let historySummaries = [], historyActiveKey = null;
 const historySelectedKeys = new Set();
 let refreshSeq = 0, actionEpoch = 0, refreshInFlight = false, historySeq = 0;
@@ -171,6 +182,7 @@ function visible() {
   return RowModel.visibleRows(state.rows, state.profiles, {
     query: $("search").value,
     status: $("status-filter").value,
+    region: activeRegionFilter,
     sort: sortColumn,
     ascending: sortAscending,
     freezeOrder: Boolean(state.running),
@@ -182,6 +194,7 @@ function visibleHistory() {
   return RowModel.historyRows(historySummaries, state.profiles, {
     query: $("history-search") ? $("history-search").value : "",
     selectedOnly: historySelectedOnly,
+    region: historyRegionFilter,
     sort: historySortColumn,
     ascending: historySortAscending
   });
@@ -535,6 +548,13 @@ function updateRowEntry(entry, row, maxSpeed, isRankOne = false, isCurrent = fal
     scoreText = "队列中";
     scoreTone = "waiting";
     speedText = "排队等待";
+  } else if (row.state === "探活中") {
+    scoreText = "探活中";
+    scoreTone = "testing";
+    speedText = "0流量探测…";
+  } else if (row.score == null && row.probe_alive === true && row.state === "存活") {
+    scoreText = "● 存活";
+    scoreTone = "alive";
   } else if (row.score == null && row.stage1_score != null && row.state && row.state.startsWith("初筛")) {
     scoreText = row.state;
     scoreTone = "stage1";
@@ -547,16 +567,25 @@ function updateRowEntry(entry, row, maxSpeed, isRankOne = false, isCurrent = fal
 
   const rankText = isRankOne ? "#1" : (row.eligible && row.score != null ? String(rowIndex + 1) : "—");
   const protoText = row.node_type ? String(row.node_type).toUpperCase() : "—";
-  const lossText = row.successes == null ? "—" : `${Math.round((6 - row.successes) * 100 / 6)}%`;
+  let lossText = "—";
+  if (row.successes != null) {
+    lossText = `${Math.round((6 - row.successes) * 100 / 6)}%`;
+  } else if (row.probe_attempts > 0 && row.probe_successes != null) {
+    lossText = `${Math.round((row.probe_attempts - row.probe_successes) * 100 / row.probe_attempts)}%`;
+  }
+  const latVal = row.latency != null ? row.latency : (row.probe_alive === true ? row.probe_latency : null);
+  const jitVal = row.jitter != null ? row.jitter : (row.probe_alive === true ? row.probe_jitter : null);
+  const latText = latVal != null ? `${latVal.toFixed(0)} ms` : (row.probe_alive === false ? "超时" : "—");
+  const jitText = jitVal != null ? `${jitVal.toFixed(0)} ms` : "—";
   const values = [
     rankText,
     row.profile,
     row.name,
     protoText,
     speedText,
-    row.latency == null ? "—" : `${row.latency.toFixed(0)} ms`,
+    latText,
     lossText,
-    row.jitter == null ? "—" : `${row.jitter.toFixed(0)} ms`,
+    jitText,
     scoreText
   ];
   for (let i = 0; i < values.length; i++) {
@@ -667,11 +696,12 @@ function updateRowEntry(entry, row, maxSpeed, isRankOne = false, isCurrent = fal
       td.textContent = v;
       td.title = i === 6 && row.successes != null ? `${v}（${row.successes}/6 次成功）` : v;
     }
-    if (i === 5) td.classList.toggle("latency-cell", row.latency != null);
+    if (i === 5) td.classList.toggle("latency-cell", row.latency != null || row.probe_alive === true);
     if (i === 6) td.classList.toggle("loss-warn", row.successes != null && row.successes < 6);
     if (i === 8) {
       td.classList.toggle("score-top", Boolean(row.eligible && row.score != null));
       td.classList.toggle("score-testing", scoreTone === "testing");
+      td.classList.toggle("score-alive", scoreTone === "alive");
       td.classList.toggle("score-failed", scoreTone === "failed");
     }
   }
@@ -746,12 +776,13 @@ function renderEmptyState(mode, itemsLength) {
         actions.push({label: "勾选当前订阅", primary: true, action: () => profileSelection(curCompat.uid, true)});
       }
       actions.push({label: "全选全部订阅", primary: !curCompat, action: () => $("all-profiles")?.click()});
-    } else if (query || statusFilter !== "all") {
+    } else if (query || statusFilter !== "all" || activeRegionFilter !== "all") {
       icon = "⌕";
       title = "当前筛选条件下没有节点";
-      desc = "可清空搜索词并切回「全部」状态查看已选订阅下的全部节点";
+      desc = "可清空搜索词、地区并切回「全部」状态查看已选订阅下的全部节点";
       actions.push({label: "重置筛选条件", primary: true, action: () => {
         if ($("search")) $("search").value = "";
+        activeRegionFilter = "all";
         setStatusFilter("all");
       }});
     } else {
@@ -1077,9 +1108,10 @@ function lossTone(pct) {
 
 function updateChampion() {
   const eyebrow = $("best-eyebrow");
+  const autopilotSuffix = Boolean(state.patrol?.armed && state.patrol?.auto_switch) ? " · 自动托管中" : "";
   if (viewMode === "history") {
     const winTitle = {"24h": "24小时", "7d": "7天", "30d": "30天", "peak": "晚高峰"}[historyWindow] || "7天";
-    if (eyebrow) eyebrow.textContent = `长效优选 · ${winTitle}`;
+    if (eyebrow) eyebrow.textContent = `长效优选 · ${winTitle}${autopilotSuffix}`;
     const hero = activeHeroRow();
     updateSparkline(null);
     if (!hero) {
@@ -1115,7 +1147,7 @@ function updateChampion() {
     return;
   }
 
-  if (eyebrow) eyebrow.textContent = "最优路由";
+  if (eyebrow) eyebrow.textContent = `最优路由${autopilotSuffix}`;
   const best = winner();
   const hero = best || activeHeroRow();
   if (!hero) {
@@ -1174,6 +1206,14 @@ function updateChampion() {
     setTelemetryItem(2, "抖动", "测算中", "muted");
     setTelemetryItem(3, "丢包", "测算中", "muted");
     setReadyPill("● 实时吞吐探测", "active");
+  } else if (hero.probe_alive === true && hero.probe_latency != null) {
+    $("best-profile").textContent = `${hero.profile}${hero.node_type ? ` · ${hero.node_type.toUpperCase()}` : ""}${usingNow ? " · 使用中" : ""} · 0流量探活`;
+    setTelemetryItem(1, "延迟", `${hero.probe_latency.toFixed(0)} ms`, latencyTone(hero.probe_latency));
+    setTelemetryItem(2, "抖动", hero.probe_jitter == null ? "—" : `${hero.probe_jitter.toFixed(0)} ms`, jitterTone(hero.probe_jitter));
+    setTelemetryItem(3, "状态", "0流量存活", "good");
+    setReadyPill(state.running ? "● 秒测延迟中" : (usingNow ? "● 当前使用中" : "● 探活存活"), state.running ? "active" : "ok");
+    updateSparkline(null);
+    setAnimatedChampionNumbers(null, null, "存活", "—");
   } else {
     $("best-profile").textContent = `${hero.profile}${usingNow ? " · 使用中" : ""} · 状态：${hero.state}`;
     setTelemetryItem(1, "延迟", "—", "muted");
@@ -1245,7 +1285,7 @@ function setStatusFilter(val) {
 function updateFilterPills() {
   const current = $("status-filter")?.value || "all";
   const counts = typeof RowModel.bucketCounts === "function"
-    ? RowModel.bucketCounts(state.rows, state.profiles, $("search")?.value || "")
+    ? RowModel.bucketCounts(state.rows, state.profiles, $("search")?.value || "", activeRegionFilter)
     : {all: 0, valid: 0, testing: 0, failed: 0};
   if ($("fc-all")) $("fc-all").textContent = String(counts.all);
   if ($("fc-valid")) $("fc-valid").textContent = String(counts.valid);
@@ -1255,6 +1295,81 @@ function updateFilterPills() {
     const isAct = btn.dataset.status === current;
     btn.classList.toggle("active", isAct);
     btn.setAttribute("aria-pressed", String(isAct));
+  }
+}
+
+function renderRegionStrip() {
+  const strip = $("region-strip");
+  const chipsHost = $("region-chips");
+  const probeBtn = $("probe-btn");
+  const stepper = $("funnel-stepper");
+  if (!strip || !chipsHost) return;
+  const isHistory = viewMode === "history";
+  const selectedProfiles = new Set((state.profiles || []).filter(p => p.selected).map(p => p.uid));
+  const sourceItems = isHistory
+    ? (historySummaries || []).filter(s => !historySelectedOnly || selectedProfiles.has(s.uid))
+    : (state.rows || []).filter(r => selectedProfiles.has(r.uid));
+  const counts = {};
+  for (const item of sourceItems) {
+    const reg = item.region || "OTHER";
+    counts[reg] = (counts[reg] || 0) + 1;
+  }
+  const presentRegions = REGION_ORDER.filter(code => (counts[code] || 0) > 0);
+  const showChips = presentRegions.length >= 2;
+  const currentFilter = isHistory ? historyRegionFilter : activeRegionFilter;
+  if (currentFilter !== "all" && (!showChips || !(counts[currentFilter] > 0))) {
+    if (isHistory) historyRegionFilter = "all";
+    else activeRegionFilter = "all";
+  }
+  const effFilter = isHistory ? historyRegionFilter : activeRegionFilter;
+  const showStrip = isHistory ? showChips : (sourceItems.length > 0 || Boolean(state.probing));
+  strip.hidden = !showStrip;
+  if (probeBtn) {
+    probeBtn.hidden = isHistory;
+    probeBtn.disabled = Boolean(state.running || busy || sourceItems.length === 0);
+  }
+  if (stepper) {
+    let stepText = "";
+    if (state.running && state.probing && state.funnel_stage === 0) {
+      stepText = "① 0流量秒扫 ● → ② 1MiB海选 → ③ 独占决选";
+    } else if (state.running && state.probing) {
+      const rp = state.run_progress || {done: 0, total: 0};
+      stepText = `⚡ 0流量秒扫 ${rp.done}/${rp.total}`;
+    } else if (state.running && state.funnel_stage === 1) {
+      stepText = state.funnel_used_stage0 ? "① 秒扫✓ → ② 1MiB海选 ● → ③ 独占决选" : "① 1MiB海选 ● → ② 20MiB独占决选";
+    } else if (state.running && state.funnel_stage === 2) {
+      stepText = state.funnel_used_stage0 ? "① 秒扫✓ → ② 海选✓ → ③ 20MiB独占决选 ●" : "① 海选✓ → ② 20MiB独占决选 ●";
+    }
+    stepper.textContent = stepText;
+    stepper.hidden = !stepText;
+  }
+  const sig = `${isHistory ? "H" : "L"}|${showChips ? 1 : 0}|${effFilter}|${sourceItems.length}|${presentRegions.map(c => `${c}:${counts[c]}`).join(",")}`;
+  if (sig === lastRegionChipSig) return;
+  lastRegionChipSig = sig;
+  chipsHost.replaceChildren();
+  if (!showChips) return;
+  const makeChip = (code, labelText) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "region-chip" + (effFilter === code ? " active" : "");
+    btn.dataset.region = code;
+    btn.setAttribute("aria-pressed", String(effFilter === code));
+    btn.textContent = labelText;
+    btn.onclick = () => {
+      if (viewMode === "history") {
+        historyRegionFilter = (historyRegionFilter === code && code !== "all") ? "all" : code;
+        renderHistoryRows();
+      } else {
+        activeRegionFilter = (activeRegionFilter === code && code !== "all") ? "all" : code;
+        renderRows();
+      }
+      renderRegionStrip();
+    };
+    return btn;
+  };
+  chipsHost.append(makeChip("all", `全部 ${sourceItems.length}`));
+  for (const code of presentRegions) {
+    chipsHost.append(makeChip(code, `${REGION_CHIP_LABELS[code] || code} ${counts[code]}`));
   }
 }
 
@@ -1384,6 +1499,25 @@ function renderPatrolPopoverContent() {
       list.append(li);
     }
   }
+  const logList = $("patrol-pop-log");
+  if (logList) {
+    logList.replaceChildren();
+    const events = Array.isArray(state.autopilot_events) ? state.autopilot_events.slice(0, 5) : [];
+    if (!events.length) {
+      const li = document.createElement("li");
+      li.textContent = "暂无自动切换、秒切或秒扫记录";
+      logList.append(li);
+    } else {
+      for (const ev of events) {
+        const li = document.createElement("li");
+        if (ev.kind) li.className = "ev-" + ev.kind;
+        const d = new Date((ev.timestamp || 0) * 1000);
+        const ts = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+        li.textContent = `[${ts}] ${ev.summary || ""}`;
+        logList.append(li);
+      }
+    }
+  }
 }
 
 function closePatrolPopover(restoreFocus = false) {
@@ -1506,13 +1640,14 @@ function renderPatrolAndHealth() {
 function render() {
   hydratePreferences(state.preferences);
   if (state.funnel_stage === 1) {
-    $("parallel").value = "10"; $("size").value = "1048576"; $("mode").value = "fast";
+    $("parallel").value = "6"; $("size").value = "1048576"; $("mode").value = "fast";
   } else if (state.funnel_stage === 2) {
-    $("parallel").value = "2"; $("size").value = "20971520"; $("mode").value = "accurate";
+    $("parallel").value = "1"; $("size").value = "20971520"; $("mode").value = "accurate";
   }
   renderProfiles();
   renderGroups();
   renderRows();
+  renderRegionStrip();
   renderPatrolAndHealth();
   updateOverallProgress();
   const blocked = state.running || busy;
@@ -1832,6 +1967,15 @@ if ($("patrol-quota")) {
 }
 if ($("patrol-info")) $("patrol-info").onclick = () => togglePatrolPopover();
 if ($("patrol-pop-close")) $("patrol-pop-close").onclick = () => closePatrolPopover(true);
+if ($("probe-btn")) {
+  $("probe-btn").onclick = () => {
+    if (busy || state.running) return;
+    if (typeof api().probe_nodes !== "function") return;
+    runBusy(async () => {
+      await call("probe_nodes", {});
+    });
+  };
+}
 
 if ($("health-pill")) {
   $("health-pill").onclick = async () => {

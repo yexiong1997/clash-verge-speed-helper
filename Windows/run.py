@@ -24,6 +24,7 @@ class PublicApi:
     def start(self, value): return self._desktop.start(value)
     def retest_node(self, value): return self._desktop.retest_node(value)
     def start_funnel(self, value): return self._desktop.start_funnel(value)
+    def probe_nodes(self, value=None): return self._desktop.probe_nodes(value)
     def stop(self): return self._desktop.stop()
     def refresh_groups(self): return self._desktop.refresh_groups()
     def switch_manual(self, value): return self._desktop.switch_manual(value)
