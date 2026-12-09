@@ -308,6 +308,46 @@ def main():
                 assert dead_obj["download_complete"] is False and dead_obj["received_bytes"] == 0
                 assert dead_elapsed < 2.2, f"dead node did not fail-fast: {dead_elapsed:.2f}s"
                 print(f"PASS /hang-head transport fail-fast ({dead_elapsed:.2f}s)")
+                # Batch streaming mode (-batch-v1): single-process probe + speed + unsafe node isolation
+                batch_cfg = (
+                    "proxies:\n"
+                    f"  - name: batch-good-1\n    type: http\n    server: 127.0.0.1\n    port: {port}\n    username: u\n    password: {SECRET}\n"
+                    f"  - name: batch-good-2\n    type: http\n    server: 127.0.0.1\n    port: {port}\n    username: u\n    password: {SECRET}\n"
+                    f"  - name: batch-unsafe-ssh\n    type: ssh\n    server: 127.0.0.1\n    port: {port}\n    username: u\n    password: {SECRET}\n"
+                )
+                probe_args = command + [
+                    "-c", "-", "-batch-v1", "-batch-mode", "probe", "-batch-parallel", "4",
+                    "-server-url", f"http://127.0.0.1:{target_port}/good",
+                    "-max-latency", "500ms", "-rename=false",
+                ]
+                env_b = {key: home for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+                                               "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME")}
+                if sys.platform != "win32":
+                    env_b["TMPDIR"] = "/dev/null"
+                else:
+                    for key in ("SystemRoot", "WINDIR"):
+                        if key in os.environ:
+                            env_b[key] = os.environ[key]
+                pb = subprocess.run(probe_args, input=batch_cfg.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_b, timeout=12)
+                assert pb.returncode == 0 and pb.stderr == b"", f"batch probe failed: {pb.returncode}"
+                assert SECRET.encode() not in pb.stdout + pb.stderr and b"127.0.0.1" not in pb.stdout + pb.stderr
+                probe_rows = {json.loads(ln)["node_name"]: json.loads(ln) for ln in pb.stdout.decode().splitlines() if ln.strip()}
+                assert set(probe_rows) == {"batch-good-1", "batch-good-2", "batch-unsafe-ssh"}, probe_rows
+                assert probe_rows["batch-good-1"]["alive"] is True and probe_rows["batch-good-1"]["head_successes"] == 3
+                assert probe_rows["batch-unsafe-ssh"]["alive"] is False and probe_rows["batch-unsafe-ssh"]["node_type"] == "unsupported"
+                speed_args = command + [
+                    "-c", "-", "-batch-v1", "-batch-mode", "speed", "-batch-parallel", "2",
+                    "-server-url", f"http://127.0.0.1:{target_port}/good",
+                    "-download-size", str(SIZE * 2), "-concurrent", "2",
+                    "-timeout", "300ms", "-max-latency", "500ms", "-rename=false",
+                ]
+                sb = subprocess.run(speed_args, input=batch_cfg.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_b, timeout=12)
+                assert sb.returncode == 0 and sb.stderr == b"", f"batch speed failed: {sb.returncode}"
+                assert SECRET.encode() not in sb.stdout + sb.stderr and b"127.0.0.1" not in sb.stdout + sb.stderr
+                speed_rows = {json.loads(ln)["node_name"]: json.loads(ln) for ln in sb.stdout.decode().splitlines() if ln.strip()}
+                assert speed_rows["batch-good-1"]["download_complete"] is True and speed_rows["batch-good-1"]["download_bytes_per_second"] > 0
+                assert speed_rows["batch-unsafe-ssh"]["download_complete"] is False and speed_rows["batch-unsafe-ssh"]["node_type"] == "unsupported"
+                print("PASS -batch-v1 probe, speed, and unsafe-node isolation")
                 assert Target.redirected == 0, "a redirect was followed"
                 for regex, config in ((r"\Amissing\z", None), ("[", None),
                                       (r"\Asynthetic-node\z", "not: [valid\n" + SECRET)):

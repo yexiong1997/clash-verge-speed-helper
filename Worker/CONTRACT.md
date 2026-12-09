@@ -48,3 +48,10 @@ Endpoint validation checks syntax and selected protocol options; **it is not an 
 A conforming implementation rejects redirected HEADs, non-2xx responses, truncated, oversized, timed-out and otherwise errored streams and invalid or mismatched `Content-Range` for 206 responses. It must not accept a complete-looking prefix without verifying EOF. HTTP client settings and each stream's byte limit must enforce these checks without emitting response content. Tests must not rely on any existing installed app, Clash configuration, proxy, service, or credential.
 
 The contract is the intended interface; a build or test failure must be reported as such rather than represented as a verified result.
+
+## Batch streaming mode (`-batch-v1`)
+
+In addition to single-node `-json-v1`, the worker supports a single-process NDJSON batch mode (`-batch-v1`, mutually exclusive with `-json-v1`) that parses the stdin YAML once and streams one JSON object per finished node on stdout:
+
+- **Zero-traffic probe (`-batch-mode probe`)**: `-batch-parallel 1..32` (default `24`), `-max-latency <dur>`, optional `-f <regex>`. Each node goes through the same pre-construction endpoint validation gate (`constructValidated`) and runs 3 HEAD requests with 2-strike transport fail-fast and cold-first-HEAD exclusion, emitting `{"version":1,"mode":"probe","node_name","node_type","head_attempts":3,"head_successes","latency_ms","jitter_ms","alive"}`.
+- **Streaming speed (`-batch-mode speed`)**: `-batch-parallel 1..10` (default `6`), `-download-size`, `-concurrent`, `-timeout`, `-max-latency`, optional `-max-duration <0..120s>`. When `-max-duration` expires cleanly after body transfer has begun and at least `256 KiB` has been received with zero hard stream errors, the node concludes with `download_complete:true`, `time_capped:true`, and steady body-transfer `download_bytes_per_second`. Optional stderr `progress:1` lines include `node_name`. Unsafe/unsupported nodes are rejected before adapter construction and emitted with `node_type:"unsupported"` without raw error or proxy details.

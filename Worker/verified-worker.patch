@@ -11,7 +11,7 @@
  	PacketLoss    float64        `json:"packet_loss"`
 --- /dev/null
 +++ b/cmd/verified-worker/main.go
-@@ -0,0 +1,796 @@
+@@ -0,0 +1,836 @@
 +// Verified JSON worker, derived from faceair/clash-speedtest v1.8.6
 +// (GPL-3.0); see the accompanying source patch and provenance notice.
 +package main
@@ -79,6 +79,10 @@
 +	streams                int
 +	timeout, latency       time.Duration
 +	rename, json           bool
++	batch                  bool
++	batchMode              string
++	batchParallel          int
++	maxDuration            time.Duration
 +}
 +
 +func parseOptions() (options, bool) {
@@ -94,13 +98,42 @@
 +	fs.DurationVar(&o.latency, "max-latency", 0, "")
 +	fs.BoolVar(&o.rename, "rename", true, "")
 +	fs.BoolVar(&o.json, "json-v1", false, "")
++	fs.BoolVar(&o.batch, "batch-v1", false, "")
++	fs.StringVar(&o.batchMode, "batch-mode", "", "")
++	fs.IntVar(&o.batchParallel, "batch-parallel", 0, "")
++	fs.DurationVar(&o.maxDuration, "max-duration", 0, "")
 +	if fs.Parse(os.Args[1:]) != nil || fs.NArg() != 0 || (o.config != "/dev/stdin" && o.config != "-") ||
-+		o.filter == "" || o.server == "" || !o.json || o.rename || o.streams < 1 ||
-+		o.streams > maxStreams || o.size < int64(o.streams) ||
-+		o.size > math.MaxInt64-maxStreams || o.timeout <= 0 || o.latency <= 0 {
++		o.server == "" || o.rename || o.latency <= 0 || o.json == o.batch {
 +		return o, false
 +	}
-+	return o, true
++	if o.json {
++		if o.filter == "" || o.streams < 1 || o.streams > maxStreams || o.size < int64(o.streams) ||
++			o.size > math.MaxInt64-maxStreams || o.timeout <= 0 || o.batchMode != "" || o.batchParallel != 0 || o.maxDuration != 0 {
++			return o, false
++		}
++		return o, true
++	}
++	if o.batchMode == "probe" {
++		if o.batchParallel == 0 {
++			o.batchParallel = 24
++		}
++		if o.batchParallel < 1 || o.batchParallel > 32 || o.maxDuration != 0 {
++			return o, false
++		}
++		return o, true
++	}
++	if o.batchMode == "speed" {
++		if o.batchParallel == 0 {
++			o.batchParallel = 6
++		}
++		if o.batchParallel < 1 || o.batchParallel > 10 || o.streams < 1 || o.streams > maxStreams ||
++			o.size < int64(o.streams) || o.size > math.MaxInt64-maxStreams || o.timeout <= 0 ||
++			o.maxDuration < 0 || o.maxDuration > 120*time.Second {
++			return o, false
++		}
++		return o, true
++	}
++	return o, false
 +}
 +
 +func main() {
@@ -162,6 +195,9 @@
 +	o, ok := parseOptions()
 +	if !ok {
 +		return 1
++	}
++	if o.batch {
++		return runBatch(o, out, progressOut)
 +	}
 +	filter, err := regexp.Compile(o.filter)
 +	if err != nil {
@@ -664,11 +700,15 @@
 +}
 +
 +func testHeads(p constant.Proxy, target string, timeout time.Duration) headSummary {
++	return testHeadsCount(p, target, timeout, 6)
++}
++
++func testHeadsCount(p constant.Proxy, target string, timeout time.Duration, attempts int) headSummary {
 +	c := clientFor(p, timeout)
 +	defer c.CloseIdleConnections()
-+	summary := headSummary{latencies: make([]time.Duration, 0, 6)}
++	summary := headSummary{latencies: make([]time.Duration, 0, attempts)}
 +	consecutiveTransportErrors := 0
-+	for i := 0; i < 6; i++ {
++	for i := 0; i < attempts; i++ {
 +		req, err := http.NewRequest(http.MethodHead, target, nil)
 +		if err != nil {
 +			continue
@@ -1215,4 +1255,431 @@
 +			}
 +		})
 +	}
++}
+--- /dev/null
++++ b/cmd/verified-worker/batch.go
+@@ -0,0 +1,424 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"math"
++	"net/http"
++	"net/url"
++	"os"
++	"regexp"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/constant"
++	"gopkg.in/yaml.v2"
++)
++
++const minTimeCappedBytes int64 = 256 * 1024
++
++type batchProbeV1 struct {
++	Version       int     `json:"version"`
++	Mode          string  `json:"mode"`
++	NodeName      string  `json:"node_name"`
++	NodeType      string  `json:"node_type"`
++	HeadAttempts  int     `json:"head_attempts"`
++	HeadSuccesses int     `json:"head_successes"`
++	LatencyMS     float64 `json:"latency_ms"`
++	JitterMS      float64 `json:"jitter_ms"`
++	Alive         bool    `json:"alive"`
++}
++
++type batchSpeedV1 struct {
++	Version                int     `json:"version"`
++	Mode                   string  `json:"mode"`
++	NodeName               string  `json:"node_name"`
++	NodeType               string  `json:"node_type"`
++	HeadAttempts           int     `json:"head_attempts"`
++	HeadSuccesses          int     `json:"head_successes"`
++	LatencyMS              float64 `json:"latency_ms"`
++	JitterMS               float64 `json:"jitter_ms"`
++	ExpectedBytes          int64   `json:"expected_bytes"`
++	ReceivedBytes          int64   `json:"received_bytes"`
++	DownloadComplete       bool    `json:"download_complete"`
++	TimeCapped             bool    `json:"time_capped"`
++	DownloadBytesPerSecond float64 `json:"download_bytes_per_second"`
++}
++
++type batchProgressV1 struct {
++	Progress      int     `json:"progress"`
++	NodeName      string  `json:"node_name"`
++	Phase         string  `json:"phase"`
++	ReceivedBytes int64   `json:"received_bytes"`
++	ExpectedBytes int64   `json:"expected_bytes"`
++	BPS           float64 `json:"bps"`
++}
++
++func summarizeLatencies(latencies []time.Duration) (float64, float64) {
++	if len(latencies) == 0 {
++		return 0, 0
++	}
++	steady := latencies
++	if len(steady) >= 3 {
++		steady = steady[1:]
++	}
++	var sum float64
++	for _, d := range steady {
++		sum += float64(d) / float64(time.Millisecond)
++	}
++	mean := sum / float64(len(steady))
++	var variance float64
++	for _, d := range steady {
++		diff := float64(d)/float64(time.Millisecond) - mean
++		variance += diff * diff
++	}
++	return mean, math.Sqrt(variance / float64(len(steady)))
++}
++
++func allowedProxyType(t constant.AdapterType) bool {
++	switch t {
++	case constant.Shadowsocks, constant.ShadowsocksR, constant.Snell, constant.Socks5, constant.Http,
++		constant.Vmess, constant.Vless, constant.Trojan, constant.Hysteria, constant.Hysteria2,
++		constant.Tuic, constant.Mieru, constant.AnyTLS, constant.Sudoku:
++		return true
++	default:
++		return false
++	}
++}
++
++func emitBatchProgress(w io.Writer, mu *sync.Mutex, nodeName, phase string, received, expected int64, bps float64) {
++	if w == nil {
++		return
++	}
++	if received < 0 {
++		received = 0
++	}
++	if expected > 0 && received > expected {
++		received = expected
++	}
++	if math.IsNaN(bps) || math.IsInf(bps, 0) || bps < 0 {
++		bps = 0
++	}
++	mu.Lock()
++	_ = json.NewEncoder(w).Encode(batchProgressV1{
++		Progress:      1,
++		NodeName:      nodeName,
++		Phase:         phase,
++		ReceivedBytes: received,
++		ExpectedBytes: expected,
++		BPS:           bps,
++	})
++	mu.Unlock()
++}
++
++type batchDownloadResult struct {
++	bytes     int64
++	ok        bool
++	hardError bool
++	startOff  time.Duration
++	endOff    time.Duration
++}
++
++func downloadWithCancel(parentCtx context.Context, p constant.Proxy, target string, size int64, timeout time.Duration, started time.Time, firstBodyOffsetNs *atomic.Int64, counter *atomic.Int64) batchDownloadResult {
++	c := downloadClientFor(p, timeout)
++	defer c.CloseIdleConnections()
++	reqCtx, reqCancel := context.WithTimeout(parentCtx, overallDownloadTimeout(timeout, size))
++	defer reqCancel()
++	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
++	if err != nil {
++		return batchDownloadResult{hardError: true}
++	}
++	req.Header.Set("Range", "bytes=0-"+strconv.FormatInt(size-1, 10))
++	req.Header.Set("Accept-Encoding", "identity")
++	resp, err := c.Do(req)
++	if err != nil {
++		return batchDownloadResult{hardError: parentCtx.Err() == nil}
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode < 200 || resp.StatusCode >= 300 ||
++		(resp.StatusCode == http.StatusPartialContent && !validRange(resp.Header, size)) {
++		return batchDownloadResult{hardError: true}
++	}
++	bodyStart := time.Since(started)
++	if firstBodyOffsetNs != nil {
++		firstBodyOffsetNs.CompareAndSwap(-1, bodyStart.Nanoseconds())
++	}
++	stallTimer := time.AfterFunc(timeout, reqCancel)
++	defer stallTimer.Stop()
++	r := &io.LimitedReader{R: &idleReader{r: resp.Body, timeout: timeout, timer: stallTimer}, N: size + 1}
++	n, readErr := io.Copy(io.Discard, &countingReader{r: r, total: counter})
++	bodyEnd := time.Since(started)
++	if bodyEnd < bodyStart {
++		bodyEnd = bodyStart
++	}
++	exactOK := readErr == nil && n == size && r.N > 0
++	hardErr := !exactOK && (parentCtx.Err() == nil || r.N <= 0)
++	return batchDownloadResult{bytes: n, ok: exactOK, hardError: hardErr, startOff: bodyStart, endOff: bodyEnd}
++}
++
++func runBatch(o options, out io.Writer, progressOut io.Writer) int {
++	var filter *regexp.Regexp
++	if o.filter != "" {
++		var err error
++		filter, err = regexp.Compile(o.filter)
++		if err != nil {
++			return 1
++		}
++	}
++	u, err := url.Parse(o.server)
++	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Opaque != "" || u.Fragment != "" {
++		return 1
++	}
++	rawBytes, err := io.ReadAll(io.LimitReader(os.Stdin, maxConfigBytes+1))
++	if err != nil || len(rawBytes) > maxConfigBytes {
++		return 1
++	}
++	var checked any
++	if yaml.UnmarshalStrict(rawBytes, &checked) != nil {
++		return 1
++	}
++	var cfg rawConfig
++	if yaml.Unmarshal(rawBytes, &cfg) != nil || len(cfg.Providers) != 0 {
++		return 1
++	}
++	type jobItem struct {
++		name string
++		node map[string]any
++	}
++	seenNames := make(map[string]struct{}, len(cfg.Proxies))
++	jobs := make([]jobItem, 0, len(cfg.Proxies))
++	for _, p := range cfg.Proxies {
++		n, valid := p["name"].(string)
++		if !valid || n == "" {
++			continue
++		}
++		if filter != nil && !filter.MatchString(n) {
++			continue
++		}
++		if _, dup := seenNames[n]; dup {
++			return 1
++		}
++		seenNames[n] = struct{}{}
++		jobs = append(jobs, jobItem{name: n, node: p})
++	}
++	if len(jobs) == 0 {
++		return 1
++	}
++
++	var chunk int64
++	target := o.server
++	if o.batchMode == "speed" {
++		chunk = o.size / int64(o.streams)
++		if strings.Trim(u.Path, "/") == "" && u.RawQuery == "" {
++			target = strings.TrimRight(o.server, "/") + "/__down?bytes=" + strconv.FormatInt(chunk, 10)
++		}
++	} else if strings.Trim(u.Path, "/") == "" && u.RawQuery == "" {
++		target = strings.TrimRight(o.server, "/") + "/__down?bytes=0"
++	}
++
++	var outMu sync.Mutex
++	var progMu sync.Mutex
++	writeLine := func(v any) {
++		outMu.Lock()
++		_ = json.NewEncoder(out).Encode(v)
++		outMu.Unlock()
++	}
++
++	workers := o.batchParallel
++	if workers > len(jobs) {
++		workers = len(jobs)
++	}
++	ch := make(chan jobItem, len(jobs))
++	for _, item := range jobs {
++		ch <- item
++	}
++	close(ch)
++
++	var wg sync.WaitGroup
++	for w := 0; w < workers; w++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for item := range ch {
++				func() {
++					defer func() { _ = recover() }()
++					p, parseErr := constructValidated(item.node, func(node map[string]any) (constant.Proxy, error) {
++						return adapter.ParseProxy(node)
++					})
++					if parseErr != nil || p == nil || !allowedProxyType(p.Type()) {
++						if o.batchMode == "probe" {
++							writeLine(batchProbeV1{
++								Version: 1, Mode: "probe", NodeName: item.name, NodeType: "unsupported",
++								HeadAttempts: 3, HeadSuccesses: 0, Alive: false,
++							})
++						} else {
++							writeLine(batchSpeedV1{
++								Version: 1, Mode: "speed", NodeName: item.name, NodeType: "unsupported",
++								HeadAttempts: 6, ExpectedBytes: chunk * int64(o.streams),
++							})
++						}
++						return
++					}
++					if o.batchMode == "probe" {
++						heads := testHeadsCount(p, target, o.latency, 3)
++						lat, jit := summarizeLatencies(heads.latencies)
++						writeLine(batchProbeV1{
++							Version:       1,
++							Mode:          "probe",
++							NodeName:      item.name,
++							NodeType:      p.Type().String(),
++							HeadAttempts:  3,
++							HeadSuccesses: len(heads.latencies),
++							LatencyMS:     lat,
++							JitterMS:      jit,
++							Alive:         len(heads.latencies) > 0,
++						})
++						return
++					}
++					res := batchSpeedV1{
++						Version:       1,
++						Mode:          "speed",
++						NodeName:      item.name,
++						NodeType:      p.Type().String(),
++						HeadAttempts:  6,
++						ExpectedBytes: chunk * int64(o.streams),
++					}
++					emitBatchProgress(progressOut, &progMu, item.name, "head", 0, res.ExpectedBytes, 0)
++					heads := testHeads(p, target, o.latency)
++					res.HeadSuccesses = len(heads.latencies)
++					res.LatencyMS, res.JitterMS = summarizeLatencies(heads.latencies)
++					if heads.httpResponses == 0 && heads.transportErrors > 0 {
++						writeLine(res)
++						return
++					}
++					var progressBytes atomic.Int64
++					var firstBodyOffsetNs atomic.Int64
++					firstBodyOffsetNs.Store(-1)
++					emitBatchProgress(progressOut, &progMu, item.name, "download", 0, res.ExpectedBytes, 0)
++
++					dlCtx, dlCancel := context.WithCancel(context.Background())
++					defer dlCancel()
++					var capFired atomic.Bool
++					var capTimer *time.Timer
++					if o.maxDuration > 0 {
++						capTimer = time.AfterFunc(o.maxDuration+o.timeout, func() {
++							capFired.Store(true)
++							dlCancel()
++						})
++						defer capTimer.Stop()
++					}
++
++					results := make(chan batchDownloadResult, o.streams)
++					var swg sync.WaitGroup
++					started := time.Now()
++					for i := 0; i < o.streams; i++ {
++						swg.Add(1)
++						go func() {
++							v := batchDownloadResult{hardError: true}
++							defer func() {
++								if recover() != nil {
++									v.ok = false
++									v.hardError = true
++								}
++								results <- v
++								swg.Done()
++							}()
++							v = downloadWithCancel(dlCtx, p, target, chunk, o.timeout, started, &firstBodyOffsetNs, &progressBytes)
++						}()
++					}
++					var tickerWg sync.WaitGroup
++					stopTicker := make(chan struct{})
++					if progressOut != nil || o.maxDuration > 0 {
++						tickerWg.Add(1)
++						go func() {
++							defer tickerWg.Done()
++							ticker := time.NewTicker(120 * time.Millisecond)
++							defer ticker.Stop()
++							var lastBytes int64 = -1
++							var ticks int
++							for {
++								select {
++								case <-stopTicker:
++									return
++								case <-ticker.C:
++									ticks++
++									cur := progressBytes.Load()
++									elapsed := time.Since(started).Seconds()
++									if off := firstBodyOffsetNs.Load(); off >= 0 {
++										bodyElapsed := elapsed - float64(off)/float64(time.Second)
++										if bodyElapsed > 0 {
++											elapsed = bodyElapsed
++											if o.maxDuration > 0 && bodyElapsed >= o.maxDuration.Seconds() && cur >= minTimeCappedBytes {
++												capFired.Store(true)
++												dlCancel()
++												return
++											}
++										}
++									}
++									if progressOut != nil {
++										bps := 0.0
++										if cur > 0 && elapsed > 0 {
++											denom := elapsed
++											if denom < 0.15 {
++												denom = 0.15
++											}
++											bps = float64(cur) / denom
++										}
++										if cur != lastBytes || ticks%2 == 0 {
++											emitBatchProgress(progressOut, &progMu, item.name, "download", cur, res.ExpectedBytes, bps)
++											lastBytes = cur
++										}
++									}
++								}
++							}
++						}()
++					}
++					swg.Wait()
++					close(stopTicker)
++					tickerWg.Wait()
++					elapsed := time.Since(started).Seconds()
++					close(results)
++
++					allExact := true
++					anyHardErr := false
++					spans := make([]transfer, 0, o.streams)
++					for v := range results {
++						res.ReceivedBytes += v.bytes
++						if !v.ok {
++							allExact = false
++						}
++						if v.hardError {
++							anyHardErr = true
++						}
++						if v.bytes > 0 && v.endOff > v.startOff {
++							spans = append(spans, transfer{bytes: v.bytes, ok: true, startOff: v.startOff, endOff: v.endOff})
++						}
++					}
++					activeSec := activeTransferSeconds(spans)
++					if activeSec <= 0 {
++						activeSec = elapsed
++					}
++					if allExact && activeSec > 0 {
++						res.DownloadComplete = true
++						res.DownloadBytesPerSecond = float64(res.ReceivedBytes) / activeSec
++					} else if capFired.Load() && !anyHardErr && res.ReceivedBytes >= minTimeCappedBytes && activeSec > 0 {
++						res.DownloadComplete = true
++						res.TimeCapped = true
++						res.DownloadBytesPerSecond = float64(res.ReceivedBytes) / activeSec
++					} else {
++						res.DownloadComplete = false
++						res.DownloadBytesPerSecond = 0
++					}
++					writeLine(res)
++				}()
++			}
++		}()
++	}
++	wg.Wait()
++	return 0
 +}
