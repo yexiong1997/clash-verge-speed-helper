@@ -536,6 +536,11 @@ extension MultiAppDelegate {
         check("Cmd+/ shortcuts cheat-sheet popover opens cleanly",
               shortcutsPopover != nil && shortcutsPopover?.isShown == true)
         shortcutsPopover?.close(); shortcutsPopover = nil
+        nodeSearch.stringValue = "hk"
+        reloadVisibleRows(); updateControls()
+        check("nodeCount pill displays filtered match count when narrowed",
+              nodeCount.stringValue.contains("筛出") && nodeCount.stringValue.contains("已勾"))
+        _ = handleTableEscapeKey()
         check("healthStatusPill supports native accessibilityPerformPress",
               healthStatusPill.accessibilityPerformPress())
         updateTrayMenu()

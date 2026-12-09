@@ -581,6 +581,7 @@ thead th[aria-sort="descending"] .sort::after,thead th[aria-sort="descending"] .
 tbody tr{
   border-bottom:1px solid var(--border-subtle);
 }
+tbody tr:nth-child(even){background:color-mix(in srgb,var(--surface-2) 32%,var(--surface))}
 tbody tr:hover{background:var(--row-hover)}
 tbody tr.active,tbody tr.hist-checked{background:var(--selected-bg)}
 tbody tr.is-current-node td:first-child{box-shadow:inset 3px 0 0 var(--accent)}

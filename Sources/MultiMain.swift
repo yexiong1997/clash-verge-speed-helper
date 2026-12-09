@@ -1550,6 +1550,7 @@ final class MultiResultRowView: NSTableRowView {
     var isRecentlyScored = false { didSet { if oldValue != isRecentlyScored { needsDisplay = true } } }
     var isActiveTesting = false { didSet { if oldValue != isActiveTesting { needsDisplay = true } } }
     var isCurrentActiveNode = false { didSet { if oldValue != isCurrentActiveNode { needsDisplay = true } } }
+    var isAlternatingRow = false { didSet { if oldValue != isAlternatingRow { needsDisplay = true } } }
     var isHovered = false { didSet { if oldValue != isHovered { needsDisplay = true } } }
     private var flashIntensity: CGFloat = 0 { didSet { needsDisplay = true } }
     private var flashUsesSuccess: Bool = true
@@ -1602,6 +1603,9 @@ final class MultiResultRowView: NSTableRowView {
             path.fill()
         } else if isCurrentActiveNode {
             (MultiPalette.panel.blended(withFraction: 0.28, of: MultiPalette.successSurface) ?? MultiPalette.panel).setFill()
+            path.fill()
+        } else if isAlternatingRow {
+            (MultiPalette.panel.blended(withFraction: 0.24, of: MultiPalette.elevated) ?? MultiPalette.panel).setFill()
             path.fill()
         }
         if isCurrentActiveNode {
@@ -3283,9 +3287,17 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         window.minSize = minimumWindowContentSize
         window.contentMinSize = minimumWindowContentSize
         window.center(); window.delegate = self
-        // A persisted frame can be narrower than this fixed desktop layout.
         window.setContentSize(preferredWindowContentSize)
+#if !MULTI_UI_TEST
+        window.setFrameAutosaveName("ClashMultiSpeedHelperMainWindow")
+        let minFrameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: minimumWindowContentSize)).size
+        if window.frame.width < minFrameSize.width || window.frame.height < minFrameSize.height {
+            window.setContentSize(preferredWindowContentSize)
+            window.center()
+        }
+#else
         window.center()
+#endif
 
         let rootCanvas = MultiClearAmbientCanvas(frame: NSRect(x: 0, y: 0, width: 1240, height: 800))
         window.contentView = rootCanvas
@@ -3472,6 +3484,13 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         champReadyLabel.font = .systemFont(ofSize: 10.5, weight: .bold)
         champReadyLabel.textColor = MultiPalette.success
         let champReadyPill = champReadyPillSurface
+        champReadyPill.isInteractive = true
+        champReadyPill.toolTip = "点击定位当前正在使用的节点 (⌘J)"
+        champReadyPill.setAccessibilityElement(true)
+        champReadyPill.setAccessibilityRole(.button)
+        champReadyPill.setAccessibilityLabel("定位当前使用节点")
+        champReadyPill.onAccessibilityPress = { [weak self] in self?.jumpToActiveClashNode(nil) }
+        champReadyPill.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(jumpToActiveClashNode(_:))))
         champReadyLabel.translatesAutoresizingMaskIntoConstraints = false
         champReadyPill.addSubview(champReadyLabel)
         NSLayoutConstraint.activate([
@@ -5504,7 +5523,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         groupPopup.isEnabled = readyForAction && groupContext != nil; refreshGroupsButton.isEnabled = readyForAction && selectionPreview != nil
         let estimateCount = (funnelStage == 2 ? funnelPromotedSelection?.count : nil) ?? count
-        nodeCount.stringValue = "已勾选 \(count) / \(rows.count)"
+        nodeCount.stringValue = formattedNodeCountSummary(checkedCount: count)
         if estimateCount == 0 || selectionPreview == nil {
             trafficEstimate.stringValue = "预计最大下载：—（不含 HEAD 请求）"
         } else if let (options, _) = chosenOptions() {
@@ -5661,8 +5680,14 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         if let highlighted = highlighted, let row = visibleRows.firstIndex(where: { rows[$0].identity == highlighted }) {
             resultTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         } else { resultTable.deselectAll(nil) }
-        nodeCount.stringValue = "已勾选 \(nodeSelection?.count ?? 0) / \(rows.count)"
+        nodeCount.stringValue = formattedNodeCountSummary(checkedCount: nodeSelection?.count ?? 0)
         updateChampionCard()
+    }
+    private func formattedNodeCountSummary(checkedCount: Int) -> String {
+        if !rows.isEmpty && visibleRows.count != rows.count {
+            return "筛出 \(visibleRows.count) · 已勾 \(checkedCount)/\(rows.count)"
+        }
+        return "已勾选 \(checkedCount) / \(rows.count)"
     }
     @objc private func statusFilterChanged(_ sender: NSButton) {
         guard let filter = MultiRowStatusFilter(rawValue: sender.tag) else { return }
@@ -7825,6 +7850,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         guard tableView == resultTable else { return nil }
         let rv = MultiResultRowView()
+        rv.isAlternatingRow = (row % 2 == 1)
         let activeID = activeClashNodeIdentity()
         if viewMode == .history {
             if let activeID, historyVisibleIndices.indices.contains(row) {
