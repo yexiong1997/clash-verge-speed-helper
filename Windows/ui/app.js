@@ -1530,9 +1530,20 @@ function renderRows() {
     }
   }
   updateChampion();
-  $("traffic").textContent = selectedProfCount === 0 || checkedInSelected === 0
-    ? "预计流量 —"
-    : `预计流量 ${(checkedInSelected * Number($("size").value) / 1048576).toFixed(1)} MiB`;
+  const trafficEl = $("traffic");
+  if (selectedProfCount === 0 || checkedInSelected === 0) {
+    trafficEl.textContent = "预计流量 —";
+    trafficEl.classList.toggle("meta-pill-warn", false);
+    trafficEl.title = "";
+  } else {
+    const estMiB = checkedInSelected * Number($("size").value) / 1048576;
+    const estText = estMiB >= 1024 ? `${(estMiB / 1024).toFixed(2)} GiB` : `${estMiB.toFixed(1)} MiB`;
+    trafficEl.textContent = estMiB >= 500 ? `预计流量 ${estText} · 建议优选` : `预计流量 ${estText}`;
+    trafficEl.classList.toggle("meta-pill-warn", estMiB >= 500);
+    trafficEl.title = estMiB >= 500
+      ? `预计下载约 ${estText}（不含 HEAD 请求）；建议先「秒测延迟」或点「智能两段优选」省流`
+      : `估算最大下载流量 ${estText}（不含 HEAD 请求）`;
+  }
 }
 
 function renderGroups() {

@@ -546,6 +546,18 @@ extension MultiAppDelegate {
         check("live context menu exposes 0-traffic single-node probe and region filter",
               !rowMenuProbeItem.isHidden && rowMenuProbeItem.isEnabled &&
               !rowMenuFilterRegionItem.isHidden && rowMenuFilterRegionItem.title.contains("香港"))
+        if let bigSizeIdx = sizeValues.firstIndex(of: 20 * 1_048_576) {
+            let prevSizeIdx = sizePopup.indexOfSelectedItem
+            let prevRows = rows; let prevSel = nodeSelection
+            let bigRows = (0..<30).map { i in
+                MultiRow(identity: MultiIdentity(profile: option.id, node: "N\(i)"), profileName: "sub", nodeName: "N\(i)", index: i, measurement: nil, state: "待测速")
+            }
+            rows = bigRows; nodeSelection = Set(bigRows.map(\.identity))
+            sizePopup.selectItem(at: bigSizeIdx); updateControls()
+            let warnsHighTraffic = trafficEstimate.stringValue.contains("建议改用智能优选")
+            sizePopup.selectItem(at: prevSizeIdx); rows = prevRows; nodeSelection = prevSel; updateControls()
+            check("trafficEstimate flags >=500 MiB selections in amber with funnel suggestion", warnsHighTraffic)
+        }
         check("healthStatusPill supports native accessibilityPerformPress",
               healthStatusPill.accessibilityPerformPress())
         updateTrayMenu()

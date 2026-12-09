@@ -300,6 +300,9 @@ button.btn-copied{color:var(--ok);background:var(--ok-bg);border-color:var(--ok-
   border-radius:5px;padding:1px 7px;
   font-variant-numeric:tabular-nums;white-space:nowrap;
 }
+.meta-pill.meta-pill-warn{
+  color:var(--warn);background:var(--warn-bg);border-color:color-mix(in srgb,var(--warn) 38%,transparent);
+}
 .source-actions{display:flex;align-items:center;gap:4px}
 
 .profile-list{

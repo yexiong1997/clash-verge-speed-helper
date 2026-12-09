@@ -5541,10 +5541,23 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         nodeCount.stringValue = formattedNodeCountSummary(checkedCount: count)
         if estimateCount == 0 || selectionPreview == nil {
             trafficEstimate.stringValue = "预计最大下载：—（不含 HEAD 请求）"
+            trafficEstimate.textColor = MultiPalette.muted
+            trafficEstimate.toolTip = nil
         } else if let (options, _) = chosenOptions() {
             let total = Double(estimateCount) * Double(options.downloadBytes) / 1_048_576
             let scopeText = funnelStage == 2 ? "二阶段加压 \(estimateCount) 晋级节点" : "\(estimateCount) 节点"
-            trafficEstimate.stringValue = "预计最大下载：\(scopeText) ≈ \(String(format: "%.2f", total)) MiB（不含 HEAD 请求）"
+            let sizeText = total >= 1024.0
+                ? String(format: "%.2f GiB", total / 1024.0)
+                : String(format: "%.2f MiB", total)
+            if total >= 500.0 && funnelStage != 2 {
+                trafficEstimate.stringValue = "预计最大下载：\(scopeText) ≈ \(sizeText) · 建议改用智能优选"
+                trafficEstimate.textColor = MultiPalette.warning
+                trafficEstimate.toolTip = "当前勾选节点预计下载量较大（约 \(sizeText)，不含 HEAD 请求）；建议先点「秒测延迟」或使用「智能两段优选」省流"
+            } else {
+                trafficEstimate.stringValue = "预计最大下载：\(scopeText) ≈ \(sizeText)（不含 HEAD 请求）"
+                trafficEstimate.textColor = MultiPalette.muted
+                trafficEstimate.toolTip = "估算最大下载流量（不含轻量 HEAD 探测开销）"
+            }
         }
         if busy { profileTable.deselectAll(nil) }
         if busy != displayedBusyState {
@@ -6189,12 +6202,20 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 } else if hadFailure && self.probeDoneCount == 0 {
                     self.status.stringValue = "⚡ 秒测延迟未完成：测速组件异常或不支持 -batch-v1。"
                 } else {
+                    let aliveLats = self.rows.compactMap { ($0.probeAlive == true) ? $0.probeLatencyMs : nil }.sorted()
+                    let latDetail: String
+                    if let fastest = aliveLats.first {
+                        let median = aliveLats[aliveLats.count / 2]
+                        latDetail = String(format: " · 最快 %.0fms · 中位 %.0fms", fastest, median)
+                    } else {
+                        latDetail = ""
+                    }
                     self.autopilotEventLog.append(TelemetryAutopilotEvent(
                         timestamp: Date().timeIntervalSince1970,
                         kind: "probe",
-                        summary: "0流量秒测延迟：扫描 \(self.probeTotalCount) 节点，存活 \(self.probeAliveCount) 个"
+                        summary: "0流量秒测延迟：扫描 \(self.probeTotalCount) 节点，存活 \(self.probeAliveCount) 个\(latDetail)"
                     ))
-                    self.status.stringValue = "⚡ 0流量秒扫完成：\(self.probeAliveCount)/\(self.probeTotalCount) 节点存活，已按延迟升序排列（未消耗下载流量）。"
+                    self.status.stringValue = "⚡ 0流量秒扫完成：\(self.probeAliveCount)/\(self.probeTotalCount) 节点存活\(latDetail)（未消耗下载流量）。"
                 }
                 self.updateControls()
             }
