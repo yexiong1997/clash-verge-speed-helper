@@ -29,6 +29,7 @@
   --danger-border:#E5B5B2;
   --track:#E5EAF1;
   --shadow-pop:0 8px 24px rgba(16,24,40,.14);
+  --ease-out:cubic-bezier(0.23,1,0.32,1);
 }
 @media (prefers-color-scheme:dark){
   :root{
@@ -113,6 +114,9 @@ button{
   padding:5px 11px;
   font-size:12.5px;
   font-weight:500;
+  transition:background-color 140ms var(--ease-out),border-color 140ms var(--ease-out),color 140ms var(--ease-out),transform 110ms var(--ease-out);
+}
+button:active:not(:disabled){transform:scale(0.97)}
   line-height:1.25;
   white-space:nowrap;
   transition:background-color 110ms ease-out,border-color 110ms ease-out,color 110ms ease-out;
@@ -731,7 +735,10 @@ tr.is-rank-1 .hist-rank-text{color:var(--accent)}
 .patrol-popover{
   position:fixed;z-index:35;width:360px;max-width:calc(100vw - 24px);
   padding:12px 14px;box-shadow:var(--shadow-pop);
+  transform-origin:top right;
+  animation:popIn 150ms var(--ease-out);
 }
+@keyframes popIn{from{opacity:0;transform:scale(0.96) translateY(-3px)}to{opacity:1;transform:scale(1) translateY(0)}}
 .patrol-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
 .patrol-pop-head strong{font-size:13px;font-weight:650}
 .patrol-pop-close{width:24px;height:24px;padding:0;border-radius:5px;display:grid;place-items:center;font-size:15px}

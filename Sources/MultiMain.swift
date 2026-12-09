@@ -1612,7 +1612,7 @@ final class MultiTableView: NSTableView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let area = hoverTrackingArea { removeTrackingArea(area) }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
                                   owner: self, userInfo: nil)
         addTrackingArea(area)
         hoverTrackingArea = area
@@ -1857,11 +1857,11 @@ final class MultiClearGlassButton: NSButton {
         }
         let start = hoverProgress
         let t0 = ProcessInfo.processInfo.systemUptime
-        let duration: TimeInterval = 0.11
+        let duration: TimeInterval = 0.13
         let t = Timer(timeInterval: 0.016, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             let p = min(1.0, (ProcessInfo.processInfo.systemUptime - t0) / duration)
-            let eased = 1.0 - pow(1.0 - p, 2.0)
+            let eased = 1.0 - pow(1.0 - p, 3.0)
             self.hoverProgress = start + (target - start) * CGFloat(eased)
             if p >= 1.0 || MultiPalette.reducesMotion {
                 self.hoverProgress = target
@@ -1917,6 +1917,18 @@ final class MultiClearGlassButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         guard bounds.width > 2, bounds.height > 2 else { return }
         let b = bounds
+        let applyPressScale = isPressedVisual && isEnabled && !MultiPalette.reducesMotion
+        if applyPressScale, let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState()
+            ctx.translateBy(x: b.midX, y: b.midY)
+            ctx.scaleBy(x: 0.97, y: 0.97)
+            ctx.translateBy(x: -b.midX, y: -b.midY)
+        }
+        defer {
+            if applyPressScale, let ctx = NSGraphicsContext.current?.cgContext {
+                ctx.restoreGState()
+            }
+        }
         let prominent = glassStyle == .clearPrimary && isProminent && isEnabled
         let selected = glassStyle == .clearPrimary && isEnabled
         var fill: NSColor = prominent ? MultiPalette.accent :
@@ -2448,7 +2460,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let patrolButton = MultiClearGlassButton(title: "开启巡检", style: .clearSecondary, height: 22, hPadding: 9, fontSize: 11)
     private let patrolInfoButton = MultiClearGlassButton(title: "", symbol: "questionmark.circle", style: .clearSubtle, height: 20, hPadding: 5, fontSize: 11)
     private var patrolInfoPopover: NSPopover?
-    private let patrolStatusLabel = NSTextField(labelWithString: "巡检未启用 · 今日 0/80 MiB")
+    private let patrolStatusLabel = NSTextField(labelWithString: "今日 0/80 MiB")
     private let healthStatusLabel = NSTextField(labelWithString: "● 活跃探测 待命")
     private let healthStatusPill = MultiClearFrostedSurface(style: .clearSubtle, cornerRadius: 14, isCapsule: true)
     private let historyCountLabel = NSTextField(labelWithString: "0 候选")
@@ -3564,10 +3576,11 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             patrolPillRow.centerYAnchor.constraint(equalTo: patrolPill.centerYAnchor)
         ])
 
-        patrolStatusLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        patrolStatusLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
         patrolStatusLabel.textColor = MultiPalette.muted
         patrolStatusLabel.lineBreakMode = .byTruncatingTail
-        patrolStatusLabel.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        patrolStatusLabel.setContentCompressionResistancePriority(.init(240), for: .horizontal)
+        patrolStatusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         healthStatusLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
         healthStatusLabel.textColor = MultiPalette.muted
@@ -3590,7 +3603,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             healthStatusLabel.centerYAnchor.constraint(equalTo: healthStatusPill.centerYAnchor)
         ])
 
-        let patrolStripRow = row([patrolPill, patrolStatusLabel, spacer(), trayMinimizeButton, healthStatusPill], spacing: 8)
+        let patrolStripRow = row([patrolPill, patrolStatusLabel, spacer(), trayMinimizeButton, healthStatusPill], spacing: 6)
         patrolStripRow.setClippingResistancePriority(.defaultLow, for: .horizontal)
 
         let matrixStack = NSStackView(views: [matrixHeaderRow, subMidRow, strategyRouteRow, matrixDiv, paramStripRow, patrolStripRow])
@@ -4094,7 +4107,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             patrolStatusLabel.textColor = MultiPalette.accent
         } else {
             let suffix = patrolLastSummaryText.isEmpty ? "今日 \(usedMiB)/\(quotaMiB) MiB" : patrolLastSummaryText
-            patrolStatusLabel.stringValue = "巡检未启用 · \(suffix)"
+            patrolStatusLabel.stringValue = suffix
             patrolStatusLabel.textColor = MultiPalette.muted
         }
         let patrolHelp = buildPatrolToolTip()
@@ -5007,6 +5020,13 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     @objc private func selectRegionChip(_ sender: NSButton) {
         let raw = sender.identifier?.rawValue ?? "all"
         let chosen: TelemetryNodeRegion? = (raw == "all") ? nil : TelemetryNodeRegion(rawValue: raw)
+        if !MultiPalette.reducesMotion, let layer = resultTable.superview?.layer {
+            let tr = CATransition()
+            tr.type = .fade
+            tr.duration = 0.12
+            tr.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1.0, 0.32, 1.0)
+            layer.add(tr, forKey: "regionFilterFade")
+        }
         if viewMode == .history {
             historyRegionFilter = (historyRegionFilter == chosen) ? nil : chosen
             reloadVisibleHistoryRows()
