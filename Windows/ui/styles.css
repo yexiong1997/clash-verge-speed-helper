@@ -802,6 +802,10 @@ tr.is-rank-1 .hist-rank-text{color:var(--accent)}
 .confirm-card h3{margin:0 0 8px;font-size:15px;font-weight:650;color:var(--text)}
 .confirm-card p{margin:0 0 16px;font-size:13px;line-height:1.5;color:var(--text-sec);word-break:break-word}
 .confirm-actions{display:flex;justify-content:flex-end;gap:8px}
+.shortcuts-popover{position:fixed;top:64px;right:18px;width:360px;z-index:60}
+.shortcuts-list{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
+.shortcuts-list li{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--text-sec)}
+.shortcuts-list kbd{min-width:94px;font-family:ui-monospace,Consolas,monospace;font-size:11px;font-weight:600;color:var(--accent);background:var(--control);border:1px solid var(--border-subtle);border-radius:5px;padding:2px 6px;text-align:center}
 
 /* Narrow Window Adaptation (1080x700 min content) */
 @media (max-width:1160px){

@@ -518,6 +518,17 @@ function compactProfileLabel(uid, rawName) {
   return clean || rawName || uid || "";
 }
 
+function displayNodeName(raw) {
+  const s = String(raw || "");
+  const twFlag = "\uD83C\uDDF9\uD83C\uDDFC";
+  if (!s.includes(twFlag)) return s;
+  const stripped = s.replaceAll(twFlag, "");
+  if (/台湾|台灣|台北|台中|高雄|taiwan|(?:^|[^a-z0-9])tw(?:[^a-z0-9]|$)/i.test(stripped)) {
+    return stripped.replace(/ {2,}/g, " ").trim();
+  }
+  return s.replaceAll(twFlag, "[TW]").replace(/ {2,}/g, " ").trim();
+}
+
 function createRowEntry(row) {
   const tr = document.createElement("tr");
   tr.tabIndex = 0;
@@ -626,7 +637,7 @@ function updateRowEntry(entry, row, maxSpeed, isRankOne = false, isCurrent = fal
   const values = [
     rankText,
     compactProfileLabel(row.uid, row.profile),
-    row.name,
+    displayNodeName(row.name),
     protoText,
     speedText,
     latText,
@@ -932,7 +943,7 @@ function renderHistoryRows() {
     nameWrap.className = "node-name-cell";
     const nameSpan = document.createElement("span");
     nameSpan.className = "node-name-text";
-    nameSpan.textContent = s.name;
+    nameSpan.textContent = displayNodeName(s.name);
     nameWrap.append(nameSpan);
     if (isCurrent) {
       const curB = document.createElement("span");
@@ -1198,7 +1209,7 @@ function updateChampion() {
       return;
     }
     const usingNow = isActiveUsingRow(hero);
-    $("best-name").textContent = hero.name;
+    $("best-name").textContent = displayNodeName(hero.name);
     const availPct = Math.round(hero.availability_rate * 100);
     const protoPart = hero.node_type ? ` · ${hero.node_type.toUpperCase()}` : "";
     $("best-profile").textContent = `${compactProfileLabel(hero.uid, hero.profile)}${protoPart}${usingNow ? " · 使用中" : ""}`;
@@ -1239,7 +1250,7 @@ function updateChampion() {
   }
   const usingNow = isActiveUsingRow(hero);
   const shortHeroProfile = compactProfileLabel(hero.uid, hero.profile);
-  $("best-name").textContent = hero.name;
+  $("best-name").textContent = displayNodeName(hero.name);
   if (hero.score != null && hero.speed != null) {
     const speedMib = hero.speed / 1048576;
     const lossPct = hero.successes != null ? Math.round((6 - hero.successes) * 100 / 6) : null;
@@ -2609,8 +2620,16 @@ function openRowMenu(row, x, y, trigger = null) {
   }
   if ($("menu-filter-profile")) {
     $("menu-filter-profile").hidden = isHist;
-    $("menu-filter-profile").textContent = row.profile ? ("仅筛选「" + row.profile + "」") : "仅筛选「同订阅」";
+    const compactSub = compactProfileLabel(row.uid, row.profile);
+    $("menu-filter-profile").textContent = compactSub ? ("仅筛选「" + compactSub + "」") : "仅筛选「同订阅」";
     $("menu-filter-profile").disabled = !row.profile;
+  }
+  if ($("menu-filter-region")) {
+    const reg = row.region && row.region !== "OTHER" ? row.region : null;
+    const regName = reg ? ({HK:"香港",JP:"日本",SG:"新加坡",US:"美国",TW:"台湾",KR:"韩国",EU:"欧洲"}[reg] || reg) : "";
+    $("menu-filter-region").hidden = !reg;
+    $("menu-filter-region").textContent = reg ? ("仅筛选「" + regName + "」地区") : "仅筛选「同地区」";
+    $("menu-filter-region").disabled = !reg || state.running;
   }
   $("menu-copy").textContent = batchCount > 1 ? ("复制已选节点名称 (" + batchCount + " 个)") : "复制节点名称";
   if ($("menu-copy-summary")) {
@@ -2693,9 +2712,80 @@ if ($("menu-filter-profile")) {
     const row = menuRow();
     closeRowMenu();
     if (!row || !row.profile) return;
-    if ($("search")) $("search").value = row.profile;
+    const dupCount = (state.profiles || []).filter(p => p.name === row.profile).length;
+    const query = dupCount > 1 && row.uid ? `${row.profile} ${String(row.uid).slice(0, 4)}` : row.profile;
+    if ($("search")) $("search").value = query;
     renderRows();
   };
+}
+if ($("menu-filter-region")) {
+  $("menu-filter-region").onclick = () => {
+    const row = menuRow();
+    closeRowMenu();
+    if (!row || !row.region || row.region === "OTHER") return;
+    if (viewMode === "history") {
+      historyRegionFilter = row.region;
+      renderHistoryRows();
+      renderRegionStrip();
+    } else {
+      activeRegionFilter = row.region;
+      renderRows();
+      renderRegionStrip();
+    }
+  };
+}
+function closeShortcutsPopover() {
+  const sp = $("shortcuts-popover");
+  if (sp) sp.hidden = true;
+}
+function toggleShortcutsPopover() {
+  const sp = $("shortcuts-popover");
+  if (!sp) return;
+  closePatrolPopover();
+  sp.hidden = !sp.hidden;
+}
+if ($("shortcuts-pop-close")) $("shortcuts-pop-close").onclick = () => closeShortcutsPopover();
+
+function jumpToActiveNode() {
+  const g = (state.groups || []).find(item => item.name === ($("group")?.value || ""));
+  const curProf = (state.profiles || []).find(p => p.current);
+  if (!g?.now || !curProf) {
+    notify("当前策略组未检测到活跃节点，请先刷新策略组");
+    return;
+  }
+  const activeKey = `${curProf.uid}\0${g.now}`;
+  if (viewMode === "history") {
+    let target = visibleHistory().find(r => key(r) === activeKey);
+    if (!target && historySummaries.some(r => key(r) === activeKey)) {
+      if ($("history-search")) $("history-search").value = "";
+      historyRegionFilter = "all";
+      historySelectedOnly = false;
+      renderHistoryRows();
+      renderRegionStrip();
+      target = visibleHistory().find(r => key(r) === activeKey);
+    }
+    if (!target) {
+      notify(`长效优选榜中暂无当前节点「${displayNodeName(g.now)}」的记录`);
+      return;
+    }
+    historyActiveKey = activeKey;
+    renderHistoryRows();
+    notify(`已定位当前使用节点：${displayNodeName(g.now)}`);
+    return;
+  }
+  let target = visible().find(r => key(r) === activeKey);
+  if (!target && state.rows.some(r => key(r) === activeKey)) {
+    if ($("search")) $("search").value = "";
+    activeRegionFilter = "all";
+    setStatusFilter("all");
+    target = visible().find(r => key(r) === activeKey);
+  }
+  if (!target) {
+    notify(`当前使用节点「${displayNodeName(g.now)}」不在已勾选订阅中`);
+    return;
+  }
+  locateInLiveQueue(target);
+  notify(`已定位当前使用节点：${displayNodeName(g.now)}`);
 }
 $("menu-copy").onclick = async () => {
   const row = menuRow();
@@ -2753,6 +2843,10 @@ document.addEventListener("pointerdown", event => {
   if (pop && !pop.hidden && !pop.contains(event.target) && event.target !== $("patrol-info") && !$("patrol-info")?.contains(event.target)) {
     closePatrolPopover();
   }
+  const sp = $("shortcuts-popover");
+  if (sp && !sp.hidden && !sp.contains(event.target)) {
+    closeShortcutsPopover();
+  }
 });
 function isEditableTarget(el) {
   if (!el) return false;
@@ -2789,8 +2883,39 @@ document.addEventListener("keydown", event => {
     return;
   }
 
+  const sp = $("shortcuts-popover");
+  if (sp && !sp.hidden && event.key === "Escape") {
+    event.preventDefault();
+    closeShortcutsPopover();
+    return;
+  }
   const mod = Boolean(event.ctrlKey || event.metaKey);
   const k = (event.key || "").toLowerCase();
+  if (event.key === "Escape" && !mod && !event.altKey && !busy && !state.running) {
+    if (viewMode === "history") {
+      const hasF = Boolean(($("history-search")?.value || "").trim() || historyRegionFilter !== "all" || historySelectedOnly);
+      if (hasF) {
+        event.preventDefault();
+        if ($("history-search")) $("history-search").value = "";
+        historyRegionFilter = "all";
+        historySelectedOnly = false;
+        renderHistoryRows();
+        renderRegionStrip();
+        notify("已重置长效优选榜筛选条件");
+        return;
+      }
+    } else {
+      const hasF = Boolean(($("search")?.value || "").trim() || activeRegionFilter !== "all" || ($("status-filter")?.value || "all") !== "all");
+      if (hasF) {
+        event.preventDefault();
+        if ($("search")) $("search").value = "";
+        activeRegionFilter = "all";
+        setStatusFilter("all");
+        notify("已重置搜索、地区与状态筛选");
+        return;
+      }
+    }
+  }
   if (mod && !event.altKey) {
     if (k === "f" && !event.shiftKey) {
       event.preventDefault();
@@ -2799,6 +2924,16 @@ document.addEventListener("keydown", event => {
         box.focus();
         if (typeof box.select === "function") box.select();
       }
+      return;
+    }
+    if (k === "j" && !event.shiftKey) {
+      event.preventDefault();
+      jumpToActiveNode();
+      return;
+    }
+    if (event.key === "/" && !event.shiftKey) {
+      event.preventDefault();
+      toggleShortcutsPopover();
       return;
     }
     if (k === "r" && !event.shiftKey) {
@@ -2823,7 +2958,7 @@ document.addEventListener("keydown", event => {
     }
     if (k === "l" && event.shiftKey) {
       event.preventDefault();
-      if (!busy && !state.running && viewMode === "live") $("funnel")?.click();
+      if (!busy && !state.running) $("funnel")?.click();
       return;
     }
     if (event.key === "." && !event.shiftKey) {
@@ -2893,7 +3028,7 @@ document.addEventListener("keydown", event => {
     }
   }
 });
-window.addEventListener("blur", () => { closeRowMenu(); closePatrolPopover(); });
+window.addEventListener("blur", () => { closeRowMenu(); closePatrolPopover(); closeShortcutsPopover(); });
 
 $("continue").onclick = () => {
   if (busy || state.running || state.outcome_unknown) return;

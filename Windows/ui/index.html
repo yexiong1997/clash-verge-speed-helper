@@ -136,6 +136,7 @@
     <div id="menu-live-sep" class="menu-sep" role="separator"></div>
     <button id="menu-only-node" role="menuitem">仅勾选此节点</button>
     <button id="menu-filter-profile" role="menuitem">仅筛选「同订阅」</button>
+    <button id="menu-filter-region" role="menuitem" hidden>仅筛选「同地区」</button>
     <div class="menu-sep" role="separator"></div>
     <button id="menu-copy" role="menuitem">复制节点名称</button>
     <button id="menu-copy-summary" role="menuitem">复制测速摘要</button>
@@ -151,6 +152,24 @@
       <div class="patrol-pop-log-title">最近托管动态</div>
       <ul id="patrol-pop-log" class="patrol-pop-log"></ul>
     </div>
+  </div>
+  <div id="shortcuts-popover" class="patrol-popover shortcuts-popover card" role="dialog" aria-modal="false" aria-labelledby="shortcuts-pop-title" hidden>
+    <div class="patrol-pop-head">
+      <strong id="shortcuts-pop-title">键盘快捷键速查</strong>
+      <button type="button" id="shortcuts-pop-close" class="patrol-pop-close" aria-label="关闭快捷键说明">×</button>
+    </div>
+    <ul class="shortcuts-list">
+      <li><kbd>Ctrl+Shift+P</kbd><span>0 流量秒测延迟（快速排清死节点）</span></li>
+      <li><kbd>Ctrl+Shift+L</kbd><span>智能两段 / 三段优选</span></li>
+      <li><kbd>Ctrl+.</kbd><span>停止当前测速或探活</span></li>
+      <li><kbd>Ctrl+F</kbd><span>聚焦搜索框（支持空格多关键词）</span></li>
+      <li><kbd>Ctrl+J</kbd><span>定位并高亮当前正在使用的节点</span></li>
+      <li><kbd>Ctrl+1 / 2</kbd><span>切换「实时测速」与「长效优选」</span></li>
+      <li><kbd>Space</kbd><span>勾选或取消勾选当前高亮节点</span></li>
+      <li><kbd>Esc</kbd><span>重置搜索、地区与状态筛选</span></li>
+      <li><kbd>Alt+点击订阅</kbd><span>独选单个订阅（再次 Alt+点击恢复全选）</span></li>
+      <li><kbd>Ctrl+/</kbd><span>打开或关闭此快捷键速查</span></li>
+    </ul>
   </div>
   <div id="confirm-dialog" class="confirm-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message" hidden>
     <div class="confirm-card card">

@@ -1239,9 +1239,14 @@ process.stdin.on('end', () => {
                 depth -= 1
                 self.assertGreaterEqual(depth, 0, "unexpected stray '}' in Windows/ui/styles.css")
         self.assertEqual(depth, 0, "unclosed '{' in Windows/ui/styles.css")
+        self.assertIn('id="menu-filter-region"', html)
+        self.assertIn('id="shortcuts-popover"', html)
         app_js = (ROOT / "Windows/ui/app.js").read_text(encoding="utf-8")
         self.assertIn("function compactProfileLabel(", app_js)
+        self.assertIn("function displayNodeName(", app_js)
         self.assertIn("function liveHeroActionTarget(", app_js)
+        self.assertIn("function soloOrRestoreProfile(", app_js)
+        self.assertIn("function jumpToActiveNode(", app_js)
         self.assertIn("selectedProfileUids.has(r.uid)", app_js)
         self.assertIn('"0流量探活延迟"', app_js)
         rows = [
