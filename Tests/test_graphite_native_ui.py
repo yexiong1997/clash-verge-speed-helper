@@ -458,10 +458,21 @@ extension MultiAppDelegate {
             guard let chip = hkChip else { return false }
             chip.performClick(nil)
             let onlyHK = visibleRows.count == 2 && visibleRows.allSatisfy { rows[$0].region == .hk }
+            let showsOnlyFilteredBtn = !selectOnlyFilteredButton.isHidden && selectOnlyFilteredButton.title == "仅勾这 2 项"
+            selectOnlyFilteredButton.performClick(nil)
+            let narrowedSel = nodeSelection?.count == 2 && visibleRows.allSatisfy { nodeSelection?.contains(rows[$0].identity) == true }
             chip.performClick(nil) // toggle back to all
             let restored = visibleRows.count == names.count && activeRegionFilter == nil
-            return onlyHK && restored
+            nodeSelection = Set(rows.map(\.identity)); updateControls()
+            return onlyHK && showsOnlyFilteredBtn && narrowedSel && restored
         }())
+        rows[8].probeAlive = false; rows[8].state = "不可用"
+        rows[9].probeAlive = false; rows[9].state = "不可用"
+        reloadVisibleRows(); updateControls()
+        let showsUncheckDead = !uncheckDeadButton.isHidden && uncheckDeadButton.title == "剔除 2 死节点"
+        uncheckDeadButton.performClick(nil)
+        check("uncheckDeadButton prunes dead nodes in one click",
+              showsUncheckDead && nodeSelection?.count == names.count - 2 && uncheckDeadButton.isHidden)
         let metaRows = [
             MultiRow(identity: MultiIdentity(profile: option.id, node: "剩余流量：120GB"), profileName: "sub", nodeName: "剩余流量：120GB", index: 0, measurement: nil, state: "待测速"),
             MultiRow(identity: MultiIdentity(profile: option.id, node: "电报群：t.me/test"), profileName: "sub", nodeName: "电报群：t.me/test", index: 1, measurement: nil, state: "待测速"),

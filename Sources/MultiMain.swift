@@ -2464,6 +2464,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var tableToolbarView: NSView?
     private var historyToolbarView: NSView?
     private let probeButton = MultiClearGlassButton(title: "秒测延迟", symbol: "bolt.fill", style: .clearSecondary, height: 22, hPadding: 10, fontSize: 11)
+    private let selectOnlyFilteredButton = MultiClearGlassButton(title: "仅勾筛出", style: .clearPrimary, height: 21, hPadding: 8, fontSize: 10.5)
+    private let uncheckDeadButton = MultiClearGlassButton(title: "剔除死节点", style: .clearDanger, height: 21, hPadding: 8, fontSize: 10.5)
     private let regionStripHintLabel = NSTextField(labelWithString: "")
     private let funnelStepperLabel = NSTextField(labelWithString: "")
     private var regionStripView: NSView?
@@ -3168,6 +3170,12 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         funnelButton.toolTip = "三段智能漏斗：节点 >18 时先 0 流量并发秒扫排清死节点（取前 18）→ 6 并发 1 MiB 快速海选 → 前 6 名 1 并发 20 MiB 独占带宽决选"
         probeButton.target = self; probeButton.action = #selector(startInstantProbe(_:))
         probeButton.toolTip = "0 流量高并发探活所有勾选节点（不下载测试文件），约 2 秒排清死节点并测出延迟与抖动"
+        selectOnlyFilteredButton.target = self; selectOnlyFilteredButton.action = #selector(selectOnlyFilteredNodes(_:))
+        selectOnlyFilteredButton.toolTip = "仅勾选当前筛选出的节点，自动取消其余未显示的节点"
+        selectOnlyFilteredButton.isHidden = true
+        uncheckDeadButton.target = self; uncheckDeadButton.action = #selector(uncheckDeadNodes(_:))
+        uncheckDeadButton.toolTip = "一键取消勾选所有探活或测速不可用的节点，避免下次测速浪费流量"
+        uncheckDeadButton.isHidden = true
         loadTestButton.target = self; loadTestButton.action = #selector(startLoadTest(_:))
         loadTestButton.toolTip = "设为 2 并发、精确模式（4流）、每节点 20 MiB，立即对所有已勾选节点开始加压测速"
         switchResultButton.target = self; switchResultButton.action = #selector(switchSelectedResult(_:))
@@ -3567,6 +3575,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         healthStatusLabel.setContentCompressionResistancePriority(.init(250), for: .horizontal)
         healthStatusPill.translatesAutoresizingMaskIntoConstraints = false
         healthStatusPill.isInteractive = true
+        healthStatusPill.setAccessibilityElement(true)
+        healthStatusPill.setAccessibilityRole(.button)
+        healthStatusPill.setAccessibilityLabel("立即探测当前活跃节点延迟")
         healthStatusPill.toolTip = "点击立即探测当前活跃节点延迟"
         let healthClick = NSClickGestureRecognizer(target: self, action: #selector(manualHealthProbePressed(_:)))
         healthStatusPill.addGestureRecognizer(healthClick)
@@ -3825,7 +3836,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         regionStripHintLabel.isHidden = true
         regionStripHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let regionStrip = row([regionChipsStack, regionStripHintLabel, spacer(), funnelStepperLabel, probeButton], spacing: 6)
+        let regionStrip = row([regionChipsStack, regionStripHintLabel, selectOnlyFilteredButton, spacer(), funnelStepperLabel, uncheckDeadButton, probeButton], spacing: 6)
         regionStrip.translatesAutoresizingMaskIntoConstraints = false
         regionStrip.setClippingResistancePriority(.defaultLow, for: .horizontal)
         regionStrip.isHidden = true
@@ -4630,7 +4641,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let activeLiveRow: MultiRow? = busy ? rows.filter { liveProgressByIdentity[$0.identity] != nil }.max(by: {
             (liveProgressByIdentity[$0.identity]?.bytesPerSecond ?? 0) < (liveProgressByIdentity[$1.identity]?.bytesPerSecond ?? 0)
         }) : nil
-        let hero = bestScored ?? highlighted ?? activeLiveRow ?? rows.first
+        let bestProbed: MultiRow? = rows.filter {
+            $0.probeAlive == true && $0.probeLatencyMs != nil && multiAutomaticNodeIsCandidate($0.nodeName)
+        }.min { ($0.probeLatencyMs ?? .infinity) < ($1.probeLatencyMs ?? .infinity) }
+        let hero = bestScored ?? highlighted ?? activeLiveRow ?? bestProbed ?? rows.first
         let hasPendingCrossProfile = (pendingWinner != nil || pendingManual != nil)
         champCardView.isCrossProfileReady = hasPendingCrossProfile && crossProfileReadyDetected
         func styleChampReadyPill(_ text: String, style: MultiClearGlassStyle, ink: NSColor) {
@@ -4668,7 +4682,17 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let activeTag = isActiveClashRoute ? "  ·  使用中" : ""
         champNodeLabel.stringValue = item.nodeName
         champQuickSwitchButton.isHidden = false; champRetestButton.isHidden = false
-        champQuickSwitchButton.isEnabled = !busy && !groupRefreshInFlight && !switchOutcomeUnknown && selectionPreview != nil
+        if isActiveClashRoute {
+            champQuickSwitchButton.title = "已在使用"
+            champQuickSwitchButton.symbolName = "checkmark"
+            champQuickSwitchButton.glassStyle = .clearSubtle
+            champQuickSwitchButton.isEnabled = false
+        } else {
+            champQuickSwitchButton.title = "切换最优"
+            champQuickSwitchButton.symbolName = "bolt.fill"
+            champQuickSwitchButton.glassStyle = .darkEmeraldPill
+            champQuickSwitchButton.isEnabled = !busy && !groupRefreshInFlight && !switchOutcomeUnknown && selectionPreview != nil
+        }
         champRetestButton.isEnabled = !busy && !groupRefreshInFlight && selectionPreview != nil
         if let m = item.measurement {
             champSparkline.isHidden = false
@@ -4916,6 +4940,36 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         } else {
             regionStripHintLabel.isHidden = true
         }
+        if !isHistory && !busy {
+            let filterActive = activeRegionFilter != nil || statusFilter != .all ||
+                !nodeSearch.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let visibleCandidates = visibleRows.filter { multiAutomaticNodeIsCandidate(rows[$0].nodeName) }
+            let targetCount = visibleCandidates.isEmpty ? visibleRows.count : visibleCandidates.count
+            let targetSet = Set((visibleCandidates.isEmpty ? visibleRows : visibleCandidates).map { rows[$0].identity })
+            let alreadyExact = (nodeSelection == targetSet)
+            if filterActive && targetCount > 0 && !alreadyExact {
+                selectOnlyFilteredButton.title = "仅勾这 \(targetCount) 项"
+                selectOnlyFilteredButton.isHidden = false
+                selectOnlyFilteredButton.isEnabled = true
+            } else {
+                selectOnlyFilteredButton.isHidden = true
+            }
+            let deadChecked = rows.filter { row in
+                guard nodeSelection?.contains(row.identity) == true else { return false }
+                return row.probeAlive == false || ["无效", "不可用", "秒扫不可用", "初筛无效"].contains(row.state)
+            }.count
+            let remainingAliveChecked = (nodeSelection?.count ?? 0) - deadChecked
+            if deadChecked > 0 && remainingAliveChecked > 0 {
+                uncheckDeadButton.title = "剔除 \(deadChecked) 死节点"
+                uncheckDeadButton.isHidden = false
+                uncheckDeadButton.isEnabled = true
+            } else {
+                uncheckDeadButton.isHidden = true
+            }
+        } else {
+            selectOnlyFilteredButton.isHidden = true
+            uncheckDeadButton.isHidden = true
+        }
         let currentFilter = isHistory ? historyRegionFilter : activeRegionFilter
         if let cf = currentFilter, !showChips || (counts[cf] ?? 0) == 0 {
             if isHistory { historyRegionFilter = nil } else { activeRegionFilter = nil }
@@ -4960,6 +5014,34 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             activeRegionFilter = (activeRegionFilter == chosen) ? nil : chosen
             reloadVisibleRows()
         }
+        updateControls()
+    }
+
+    @objc private func selectOnlyFilteredNodes(_ sender: Any?) {
+        guard !busy, viewMode == .live, !visibleRows.isEmpty else { return }
+        let visibleCandidates = visibleRows.filter { multiAutomaticNodeIsCandidate(rows[$0].nodeName) }
+        let chosen = visibleCandidates.isEmpty ? visibleRows : visibleCandidates
+        nodeSelection = Set(chosen.map { rows[$0].identity })
+        pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false
+        disarm("节点勾选已变化，定时已停止。")
+        reloadVisibleRows(preserving: highlightedIdentity())
+        status.stringValue = "已仅勾选当前筛选出的 \(chosen.count) 个节点（其余已自动取消）。"
+        updateControls()
+    }
+
+    @objc private func uncheckDeadNodes(_ sender: Any?) {
+        guard !busy, viewMode == .live, var sel = nodeSelection else { return }
+        let deadIDs = Set(rows.filter { row in
+            sel.contains(row.identity) &&
+                (row.probeAlive == false || ["无效", "不可用", "秒扫不可用", "初筛无效"].contains(row.state))
+        }.map(\.identity))
+        guard !deadIDs.isEmpty, sel.count > deadIDs.count else { return }
+        sel.subtract(deadIDs)
+        nodeSelection = sel
+        pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false
+        disarm("节点勾选已变化，定时已停止。")
+        reloadVisibleRows(preserving: highlightedIdentity())
+        status.stringValue = "已从勾选列表剔除 \(deadIDs.count) 个不可用节点，剩余 \(sel.count) 个待测节点。"
         updateControls()
     }
     private func tickUIMotion() {
@@ -5710,6 +5792,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 }
                 self.status.stringValue = "⚡ 0流量秒扫：已完成 \(self.probeDoneCount)/\(self.probeTotalCount)（存活 \(self.probeAliveCount)）"
                 self.updateDockAndProgressState()
+                if outcome.alive && (self.probeAliveCount <= 3 || self.probeDoneCount % 6 == 0) {
+                    self.updateChampionCard()
+                }
             },
             onFinish: { [weak self] wasCancelled, hadFailure in
                 guard let self, !self.closed else { return }
@@ -7489,10 +7574,17 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             return nodeNameCell(item.nodeName, isCurrentActive: isCurrentActive, toolTip: isCurrentActive ? "当前 Clash Verge 策略组正在使用此节点" : item.nodeName)
         }
         if id == "rank" {
-            let isTop = (item.eligibleScore != nil && item.eligibleScore == rows.compactMap(\.eligibleScore).max())
-            let field = NSTextField(labelWithString: text)
+            let isRankedItem = (item.eligibleScore != nil || item.probeAlive == true)
+            let showVisibleRank = (sortColumnIdentifier == nil && isRankedItem)
+            let isTop = (row == 0 && sortColumnIdentifier == nil && isRankedItem) ||
+                (item.eligibleScore != nil && item.eligibleScore == rows.compactMap(\.eligibleScore).max())
+            let rankDisplay = showVisibleRank ? "\(row + 1)" : text
+            let field = NSTextField(labelWithString: rankDisplay)
             field.font = .monospacedDigitSystemFont(ofSize: 12, weight: isTop ? .bold : .regular)
             field.textColor = isTop ? MultiPalette.accent : MultiPalette.muted
+            if showVisibleRank && row != item.index {
+                field.toolTip = "当前排名 #\(row + 1) · 原序号 #\(item.index + 1)"
+            }
             return centeredCell(field, align: .center)
         }
         if id == "speed" {
@@ -7770,7 +7862,17 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let isActiveClashRoute = (activeClashNodeIdentity() == MultiIdentity(profile: hero.identity.profile, node: hero.nodeName))
         let activeTag = isActiveClashRoute ? "  ·  使用中" : ""
         champQuickSwitchButton.isHidden = !canResolve
-        champQuickSwitchButton.isEnabled = canSwitchAction && canResolve
+        if isActiveClashRoute {
+            champQuickSwitchButton.title = "已在使用"
+            champQuickSwitchButton.symbolName = "checkmark"
+            champQuickSwitchButton.glassStyle = .clearSubtle
+            champQuickSwitchButton.isEnabled = false
+        } else {
+            champQuickSwitchButton.title = "切换最优"
+            champQuickSwitchButton.symbolName = "bolt.fill"
+            champQuickSwitchButton.glassStyle = .darkEmeraldPill
+            champQuickSwitchButton.isEnabled = canSwitchAction && canResolve
+        }
         champRetestButton.isHidden = !canResolve
         champRetestButton.isEnabled = !busy && !groupRefreshInFlight && canResolve
         champSparkline.isHidden = true
