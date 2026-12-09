@@ -918,6 +918,303 @@ public func telemetrySelectPatrolIdentities(
     )
 }
 
+public struct TelemetryAutopilotPolicy: Sendable, Equatable {
+    public let leadMarginPoints: Double
+    public let cooldownSeconds: TimeInterval
+    public let minCandidateScore: Double
+    public let degradedScoreThreshold: Double
+    public let degradedHealthPenaltyThreshold: Double
+    public let failoverCooldownSeconds: TimeInterval
+    public let failoverMaxCandidates: Int
+    public let recentHealthFailureWindowSeconds: TimeInterval
+
+    public static let `default` = TelemetryAutopilotPolicy()
+
+    public init(
+        leadMarginPoints: Double = 5.0,
+        cooldownSeconds: TimeInterval = 900.0,
+        minCandidateScore: Double = 35.0,
+        degradedScoreThreshold: Double = 45.0,
+        degradedHealthPenaltyThreshold: Double = 5.0,
+        failoverCooldownSeconds: TimeInterval = 60.0,
+        failoverMaxCandidates: Int = 3,
+        recentHealthFailureWindowSeconds: TimeInterval = 600.0
+    ) {
+        self.leadMarginPoints = max(0.0, leadMarginPoints)
+        self.cooldownSeconds = max(0.0, cooldownSeconds)
+        self.minCandidateScore = max(0.0, minCandidateScore)
+        self.degradedScoreThreshold = max(0.0, degradedScoreThreshold)
+        self.degradedHealthPenaltyThreshold = max(0.0, degradedHealthPenaltyThreshold)
+        self.failoverCooldownSeconds = max(0.0, failoverCooldownSeconds)
+        self.failoverMaxCandidates = max(1, failoverMaxCandidates)
+        self.recentHealthFailureWindowSeconds = max(0.0, recentHealthFailureWindowSeconds)
+    }
+}
+
+public enum TelemetryAutopilotSwitchReason: Sendable, Equatable {
+    case betterLeader(margin: Double)
+    case currentDegraded
+    case currentUnscored
+}
+
+public enum TelemetryAutopilotHoldReason: Sendable, Equatable {
+    case alreadyBest
+    case withinMargin(delta: Double, required: Double)
+    case inCooldown(remainingSeconds: TimeInterval)
+    case noQualifiedCandidate
+}
+
+public enum TelemetryAutopilotDecision: Sendable, Equatable {
+    case switchTo(candidate: TelemetryIdentity, score: Double, currentScore: Double?, reason: TelemetryAutopilotSwitchReason)
+    case hold(reason: TelemetryAutopilotHoldReason, bestCandidate: TelemetryIdentity?, bestScore: Double?, currentScore: Double?)
+}
+
+private struct BlendedAutopilotCandidate {
+    let identity: TelemetryIdentity
+    let blendedScore: Double
+    let isQualified: Bool
+    let healthPenalty: Double
+    let lastHealthOK: Bool?
+    let lastHealthCheckAt: TimeInterval?
+    let weightedAvailability: Double
+    let medianSpeed: Double
+}
+
+private func telemetryBuildBlendedMap(
+    summaries24h: [TelemetryNodeSummary],
+    summaries7d: [TelemetryNodeSummary]
+) -> [TelemetryIdentity: BlendedAutopilotCandidate] {
+    var by24: [TelemetryIdentity: TelemetryNodeSummary] = [:]
+    var by7: [TelemetryIdentity: TelemetryNodeSummary] = [:]
+    for s in summaries24h where s.successCount > 0 { by24[s.identity] = s }
+    for s in summaries7d where s.successCount > 0 { by7[s.identity] = s }
+    var result: [TelemetryIdentity: BlendedAutopilotCandidate] = [:]
+    let allIDs = Set(by24.keys).union(by7.keys)
+    for id in allIDs {
+        if let s24 = by24[id], let s7 = by7[id] {
+            let blended = 0.65 * s24.longTermScore + 0.35 * s7.longTermScore
+            let latestHealthCheckAt: TimeInterval?
+            let latestHealthOK: Bool?
+            if let t24 = s24.lastHealthCheckAt, let t7 = s7.lastHealthCheckAt {
+                if t24 >= t7 {
+                    latestHealthCheckAt = t24; latestHealthOK = s24.lastHealthOK
+                } else {
+                    latestHealthCheckAt = t7; latestHealthOK = s7.lastHealthOK
+                }
+            } else if let t24 = s24.lastHealthCheckAt {
+                latestHealthCheckAt = t24; latestHealthOK = s24.lastHealthOK
+            } else {
+                latestHealthCheckAt = s7.lastHealthCheckAt; latestHealthOK = s7.lastHealthOK
+            }
+            result[id] = BlendedAutopilotCandidate(
+                identity: id,
+                blendedScore: blended,
+                isQualified: s7.isQualified || s24.isQualified,
+                healthPenalty: max(s24.healthPenalty, s7.healthPenalty),
+                lastHealthOK: latestHealthOK,
+                lastHealthCheckAt: latestHealthCheckAt,
+                weightedAvailability: max(s24.weightedAvailabilityRate, s7.weightedAvailabilityRate),
+                medianSpeed: s24.weightedMedianSpeedBytesPerSecond
+            )
+        } else if let s = by24[id] ?? by7[id] {
+            result[id] = BlendedAutopilotCandidate(
+                identity: id,
+                blendedScore: s.longTermScore,
+                isQualified: s.isQualified,
+                healthPenalty: s.healthPenalty,
+                lastHealthOK: s.lastHealthOK,
+                lastHealthCheckAt: s.lastHealthCheckAt,
+                weightedAvailability: s.weightedAvailabilityRate,
+                medianSpeed: s.weightedMedianSpeedBytesPerSecond
+            )
+        }
+    }
+    return result
+}
+
+private func telemetryHasRecentHealthFailure(
+    lastHealthOK: Bool?,
+    lastHealthCheckAt: TimeInterval?,
+    now: TimeInterval,
+    windowSeconds: TimeInterval
+) -> Bool {
+    guard lastHealthOK == false else { return false }
+    guard let ts = lastHealthCheckAt, ts.isFinite else { return true }
+    return (now - ts) < windowSeconds
+}
+
+public func telemetryEvaluatePatrolAutoSwitch(
+    summaries24h: [TelemetryNodeSummary],
+    summaries7d: [TelemetryNodeSummary],
+    availableIdentities: Set<TelemetryIdentity>,
+    currentIdentity: TelemetryIdentity?,
+    lastSwitchAt: TimeInterval?,
+    now: TimeInterval = Date().timeIntervalSince1970,
+    policy: TelemetryAutopilotPolicy = .default
+) -> TelemetryAutopilotDecision {
+    let blendedMap = telemetryBuildBlendedMap(summaries24h: summaries24h, summaries7d: summaries7d)
+    let currentEntry = currentIdentity.flatMap { blendedMap[$0] }
+    let currentScore = currentEntry?.blendedScore
+
+    let eligibleRaw = availableIdentities.compactMap { blendedMap[$0] }.filter { item in
+        item.blendedScore >= policy.minCandidateScore &&
+        item.healthPenalty <= 0.0 &&
+        !telemetryHasRecentHealthFailure(
+            lastHealthOK: item.lastHealthOK,
+            lastHealthCheckAt: item.lastHealthCheckAt,
+            now: now,
+            windowSeconds: policy.recentHealthFailureWindowSeconds
+        ) &&
+        item.weightedAvailability >= 0.5
+    }
+
+    let qualifiedPool = eligibleRaw.filter(\.isQualified)
+    let pool = qualifiedPool.isEmpty ? eligibleRaw : qualifiedPool
+    let ranked = pool.sorted { lhs, rhs in
+        if abs(lhs.blendedScore - rhs.blendedScore) > 1e-9 { return lhs.blendedScore > rhs.blendedScore }
+        if lhs.isQualified != rhs.isQualified { return lhs.isQualified }
+        if abs(lhs.medianSpeed - rhs.medianSpeed) > 1e-6 { return lhs.medianSpeed > rhs.medianSpeed }
+        if lhs.identity.profile != rhs.identity.profile {
+            return lhs.identity.profile.lexicographicallyPrecedes(rhs.identity.profile)
+        }
+        return lhs.identity.node.lexicographicallyPrecedes(rhs.identity.node)
+    }
+
+    guard let best = ranked.first else {
+        return .hold(reason: .noQualifiedCandidate, bestCandidate: nil, bestScore: nil, currentScore: currentScore)
+    }
+
+    if let curID = currentIdentity, curID == best.identity {
+        return .hold(reason: .alreadyBest, bestCandidate: best.identity, bestScore: best.blendedScore, currentScore: currentScore ?? best.blendedScore)
+    }
+
+    let currentDegraded: Bool
+    if let cur = currentEntry {
+        currentDegraded = (
+            cur.healthPenalty >= policy.degradedHealthPenaltyThreshold ||
+            cur.blendedScore < policy.degradedScoreThreshold ||
+            telemetryHasRecentHealthFailure(
+                lastHealthOK: cur.lastHealthOK,
+                lastHealthCheckAt: cur.lastHealthCheckAt,
+                now: now,
+                windowSeconds: policy.recentHealthFailureWindowSeconds
+            )
+        )
+    } else {
+        currentDegraded = false
+    }
+
+    if currentDegraded {
+        return .switchTo(candidate: best.identity, score: best.blendedScore, currentScore: currentScore, reason: .currentDegraded)
+    }
+
+    if let curScore = currentScore {
+        let delta = best.blendedScore - curScore
+        if delta < policy.leadMarginPoints {
+            return .hold(
+                reason: .withinMargin(delta: delta, required: policy.leadMarginPoints),
+                bestCandidate: best.identity,
+                bestScore: best.blendedScore,
+                currentScore: curScore
+            )
+        }
+        if let last = lastSwitchAt, last.isFinite, (now - last) < policy.cooldownSeconds {
+            let remaining = max(0.0, policy.cooldownSeconds - (now - last))
+            return .hold(
+                reason: .inCooldown(remainingSeconds: remaining),
+                bestCandidate: best.identity,
+                bestScore: best.blendedScore,
+                currentScore: curScore
+            )
+        }
+        return .switchTo(candidate: best.identity, score: best.blendedScore, currentScore: curScore, reason: .betterLeader(margin: delta))
+    }
+
+    if let last = lastSwitchAt, last.isFinite, (now - last) < policy.cooldownSeconds {
+        let remaining = max(0.0, policy.cooldownSeconds - (now - last))
+        return .hold(
+            reason: .inCooldown(remainingSeconds: remaining),
+            bestCandidate: best.identity,
+            bestScore: best.blendedScore,
+            currentScore: nil
+        )
+    }
+    return .switchTo(candidate: best.identity, score: best.blendedScore, currentScore: nil, reason: .currentUnscored)
+}
+
+public func telemetrySelectFailoverCandidates(
+    failingIdentity: TelemetryIdentity,
+    sameProfileCandidates: [TelemetryIdentity],
+    crossProfileCandidates: [TelemetryIdentity] = [],
+    summaries24h: [TelemetryNodeSummary],
+    summaries7d: [TelemetryNodeSummary],
+    liveScores: [TelemetryIdentity: Double] = [:],
+    lastFailoverAt: TimeInterval?,
+    now: TimeInterval = Date().timeIntervalSince1970,
+    policy: TelemetryAutopilotPolicy = .default
+) -> [TelemetryIdentity] {
+    if let last = lastFailoverAt, last.isFinite, (now - last) < policy.failoverCooldownSeconds {
+        return []
+    }
+    let blendedMap = telemetryBuildBlendedMap(summaries24h: summaries24h, summaries7d: summaries7d)
+
+    func isHealthyCandidate(_ id: TelemetryIdentity) -> Bool {
+        guard id != failingIdentity else { return false }
+        if let item = blendedMap[id] {
+            if item.healthPenalty >= policy.degradedHealthPenaltyThreshold { return false }
+            if telemetryHasRecentHealthFailure(
+                lastHealthOK: item.lastHealthOK,
+                lastHealthCheckAt: item.lastHealthCheckAt,
+                now: now,
+                windowSeconds: policy.recentHealthFailureWindowSeconds
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
+    func effectiveScore(_ id: TelemetryIdentity) -> Double? {
+        if let item = blendedMap[id] { return item.blendedScore }
+        if let live = liveScores[id], live.isFinite, live > 0 { return live }
+        return nil
+    }
+
+    func rankScored(_ list: [TelemetryIdentity]) -> [TelemetryIdentity] {
+        var seen = Set<TelemetryIdentity>()
+        var scored: [(id: TelemetryIdentity, score: Double, offset: Int)] = []
+        for (offset, id) in list.enumerated() where seen.insert(id).inserted {
+            guard isHealthyCandidate(id), let sc = effectiveScore(id), sc >= policy.minCandidateScore else { continue }
+            scored.append((id, sc, offset))
+        }
+        scored.sort { lhs, rhs in
+            if abs(lhs.score - rhs.score) > 1e-9 { return lhs.score > rhs.score }
+            return lhs.offset < rhs.offset
+        }
+        return scored.map(\.id)
+    }
+
+    var picked: [TelemetryIdentity] = []
+    var pickedSet = Set<TelemetryIdentity>()
+
+    for id in rankScored(sameProfileCandidates) {
+        if picked.count >= policy.failoverMaxCandidates { break }
+        if pickedSet.insert(id).inserted { picked.append(id) }
+    }
+    for id in rankScored(crossProfileCandidates) {
+        if picked.count >= policy.failoverMaxCandidates { break }
+        if pickedSet.insert(id).inserted { picked.append(id) }
+    }
+    // Last resort: healthy untested same-profile nodes (caller pre-probes before switching).
+    for id in sameProfileCandidates {
+        if picked.count >= policy.failoverMaxCandidates { break }
+        guard isHealthyCandidate(id), !pickedSet.contains(id) else { continue }
+        if let sc = effectiveScore(id), sc < policy.minCandidateScore { continue }
+        if pickedSet.insert(id).inserted { picked.append(id) }
+    }
+    return picked
+}
+
 private final class TelemetryMainCallback<Value>: @unchecked Sendable {
     private let callback: (Value) -> Void
     init(_ callback: @escaping (Value) -> Void) { self.callback = callback }
@@ -1451,6 +1748,62 @@ public final class TelemetryHistoryStore: @unchecked Sendable {
             let cutoff = effectiveNow - Double(self.retentionDays) * 86400.0
             let samples = self.loadSamplesLocked(since: cutoff)
             return telemetryPatrolBytesUsedToday(samples: samples, now: effectiveNow, calendar: calendar)
+        }
+    }
+
+    public func evaluatePatrolAutoSwitch(
+        availableIdentities: Set<TelemetryIdentity>,
+        currentIdentity: TelemetryIdentity?,
+        lastSwitchAt: TimeInterval?,
+        now: TimeInterval? = nil,
+        policy: TelemetryAutopilotPolicy = .default
+    ) -> TelemetryAutopilotDecision {
+        queue.sync {
+            let effectiveNow = now ?? self.nowProvider()
+            let cutoff = effectiveNow - Double(self.retentionDays) * 86400.0
+            let samples = self.loadSamplesLocked(since: cutoff)
+            let health = self.loadHealthEventsLocked(since: cutoff)
+            let s24 = telemetryComputeSummaries(samples: samples, healthEvents: health, window: .hours24, now: effectiveNow)
+            let s7 = telemetryComputeSummaries(samples: samples, healthEvents: health, window: .days7, now: effectiveNow)
+            return telemetryEvaluatePatrolAutoSwitch(
+                summaries24h: s24,
+                summaries7d: s7,
+                availableIdentities: availableIdentities,
+                currentIdentity: currentIdentity,
+                lastSwitchAt: lastSwitchAt,
+                now: effectiveNow,
+                policy: policy
+            )
+        }
+    }
+
+    public func selectFailoverCandidates(
+        failingIdentity: TelemetryIdentity,
+        sameProfileCandidates: [TelemetryIdentity],
+        crossProfileCandidates: [TelemetryIdentity] = [],
+        liveScores: [TelemetryIdentity: Double] = [:],
+        lastFailoverAt: TimeInterval?,
+        now: TimeInterval? = nil,
+        policy: TelemetryAutopilotPolicy = .default
+    ) -> [TelemetryIdentity] {
+        queue.sync {
+            let effectiveNow = now ?? self.nowProvider()
+            let cutoff = effectiveNow - Double(self.retentionDays) * 86400.0
+            let samples = self.loadSamplesLocked(since: cutoff)
+            let health = self.loadHealthEventsLocked(since: cutoff)
+            let s24 = telemetryComputeSummaries(samples: samples, healthEvents: health, window: .hours24, now: effectiveNow)
+            let s7 = telemetryComputeSummaries(samples: samples, healthEvents: health, window: .days7, now: effectiveNow)
+            return telemetrySelectFailoverCandidates(
+                failingIdentity: failingIdentity,
+                sameProfileCandidates: sameProfileCandidates,
+                crossProfileCandidates: crossProfileCandidates,
+                summaries24h: s24,
+                summaries7d: s7,
+                liveScores: liveScores,
+                lastFailoverAt: lastFailoverAt,
+                now: effectiveNow,
+                policy: policy
+            )
         }
     }
 

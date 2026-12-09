@@ -12,14 +12,17 @@ sys.path.insert(0, str(ROOT))
 
 if os.name == "nt":
     from Windows.telemetry_history import (
+        TelemetryAutopilotPolicy,
         TelemetryHealthEvent,
         TelemetryHistoryStore,
         TelemetrySampleRecord,
         telemetry_compute_health_state,
         telemetry_compute_summaries,
+        telemetry_evaluate_patrol_auto_switch,
         telemetry_is_peak_hour,
         telemetry_patrol_bytes_used_today,
         telemetry_payload_weight,
+        telemetry_select_failover_candidates,
         telemetry_select_patrol_identities,
         telemetry_weighted_quantile,
     )
@@ -311,6 +314,89 @@ class TelemetryHistoryTests(unittest.TestCase):
                 self.assertTrue(file_fallback.is_in_memory_fallback)
             finally:
                 file_fallback.close()
+
+    def test_autopilot_hysteresis_and_failover(self):
+        now = 1_760_000_000.0
+
+        def mk(ts, node, score=80.0, uid="p1", req=20 * 1_048_576):
+            return TelemetrySampleRecord(
+                timestamp=ts, profile_uid=uid, profile_name="Sub", node_name=node, node_type="vless",
+                source="manual", requested_bytes=req, streams=4, download_complete=True,
+                download_bytes_per_second=12_000_000.0, latency_ms=40.0, jitter_ms=2.0,
+                head_attempts=6, head_successes=6, composite_score=score, is_peak_hour=False,
+            )
+
+        id_cur = ("p1", "Cur")
+        id_close = ("p1", "Close")
+        id_strong = ("p1", "Strong")
+        id_fluke = ("p1", "Fluke")
+        id_cross = ("p2", "CrossTop")
+        id_sick = ("p1", "Sick")
+
+        # 1) Margin hold (< +5pt)
+        margin_samples = (
+            [mk(now - (i + 1) * 1800, "Cur", 80.0) for i in range(4)]
+            + [mk(now - (i + 1) * 1800, "Close", 83.0) for i in range(4)]
+        )
+        s24m = telemetry_compute_summaries(margin_samples, [], window="24h", now=now)
+        s7m = telemetry_compute_summaries(margin_samples, [], window="7d", now=now)
+        dm = telemetry_evaluate_patrol_auto_switch(s24m, s7m, {id_cur, id_close}, id_cur, None, now=now)
+        self.assertEqual((dm.action, dm.reason), ("hold", "within_margin"))
+
+        # 2) Strong qualified leader beats single-sample Fluke; respects 15-min cooldown then switches
+        strong_samples = (
+            margin_samples
+            + [mk(now - (i + 1) * 1800, "Strong", 94.0) for i in range(4)]
+            + [mk(now - 300, "Fluke", 99.0)]
+        )
+        s24s = telemetry_compute_summaries(strong_samples, [], window="24h", now=now)
+        s7s = telemetry_compute_summaries(strong_samples, [], window="7d", now=now)
+        dc = telemetry_evaluate_patrol_auto_switch(
+            s24s, s7s, {id_cur, id_close, id_strong, id_fluke}, id_cur, now - 300, now=now
+        )
+        self.assertEqual((dc.action, dc.reason, dc.candidate), ("hold", "in_cooldown", id_strong))
+        ds = telemetry_evaluate_patrol_auto_switch(
+            s24s, s7s, {id_cur, id_close, id_strong, id_fluke}, id_cur, now - 1000, now=now
+        )
+        self.assertEqual((ds.action, ds.reason, ds.candidate), ("switch", "better_leader", id_strong))
+
+        # 3) Degraded active node bypasses margin and cooldown
+        bad_health = [
+            TelemetryHealthEvent(timestamp=now - 120, profile_uid="p1", node_name="Cur", group_name="Proxy", ok=False, delay_ms=None, failure_kind="probe_failed"),
+            TelemetryHealthEvent(timestamp=now - 60, profile_uid="p1", node_name="Cur", group_name="Proxy", ok=False, delay_ms=None, failure_kind="probe_failed"),
+        ]
+        s24d = telemetry_compute_summaries(margin_samples, bad_health, window="24h", now=now)
+        s7d = telemetry_compute_summaries(margin_samples, bad_health, window="7d", now=now)
+        dd = telemetry_evaluate_patrol_auto_switch(s24d, s7d, {id_cur, id_close}, id_cur, now - 10, now=now)
+        self.assertEqual((dd.action, dd.reason, dd.candidate), ("switch", "current_degraded", id_close))
+
+        # 4) Failover prefers same-profile scored > cross-profile scored, skips sick & failing, enforces 60s cooldown
+        fail_samples = (
+            strong_samples
+            + [mk(now - (i + 1) * 1800, "CrossTop", 97.0, uid="p2") for i in range(4)]
+            + [mk(now - (i + 1) * 1800, "Sick", 96.0, uid="p1") for i in range(4)]
+        )
+        sick_health = [
+            TelemetryHealthEvent(timestamp=now - 180, profile_uid="p1", node_name="Sick", group_name="Proxy", ok=False, delay_ms=None, failure_kind="probe_failed"),
+        ]
+        s24f = telemetry_compute_summaries(fail_samples, sick_health, window="24h", now=now)
+        s7f = telemetry_compute_summaries(fail_samples, sick_health, window="7d", now=now)
+        cands = telemetry_select_failover_candidates(
+            id_cur,
+            [id_cur, id_sick, id_close, id_strong],
+            cross_profile_candidates=[id_cross],
+            summaries_24h=s24f,
+            summaries_7d=s7f,
+            last_failover_at=None,
+            now=now,
+        )
+        self.assertEqual(cands, (id_strong, id_close, id_cross))
+        self.assertEqual(
+            telemetry_select_failover_candidates(
+                id_cur, [id_cur, id_close, id_strong], [id_cross], s24f, s7f, last_failover_at=now - 20, now=now
+            ),
+            (),
+        )
 
 
 if __name__ == "__main__":

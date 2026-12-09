@@ -435,6 +435,100 @@ func makeSample(
             store.recordSample(makeSample(ts: now - 5, node: "HomeNode", score: 81))
             check(store.sampleCount() == 1, "expected 1 sample")
 
+        case "autopilot_hysteresis_and_failover":
+            let idCur = TelemetryIdentity(profileUID: "p1", nodeName: "Cur")
+            let idClose = TelemetryIdentity(profileUID: "p1", nodeName: "Close")
+            let idStrong = TelemetryIdentity(profileUID: "p1", nodeName: "Strong")
+            let idCross = TelemetryIdentity(profileUID: "p2", nodeName: "CrossTop")
+            let idFluke = TelemetryIdentity(profileUID: "p1", nodeName: "Fluke")
+            let idSick = TelemetryIdentity(profileUID: "p1", nodeName: "Sick")
+
+            // 1) Within +5pt margin -> hold(.withinMargin)
+            var samplesMargin: [TelemetrySampleRecord] = []
+            for i in 0..<4 {
+                samplesMargin.append(makeSample(ts: now - Double(i + 1) * 1800, uid: "p1", node: "Cur", bytes: 20 * 1_048_576, score: 80.0))
+                samplesMargin.append(makeSample(ts: now - Double(i + 1) * 1800, uid: "p1", node: "Close", bytes: 20 * 1_048_576, score: 83.0))
+            }
+            let s24m = telemetryComputeSummaries(samples: samplesMargin, healthEvents: [], window: .hours24, now: now)
+            let s7m = telemetryComputeSummaries(samples: samplesMargin, healthEvents: [], window: .days7, now: now)
+            let dMargin = telemetryEvaluatePatrolAutoSwitch(
+                summaries24h: s24m, summaries7d: s7m,
+                availableIdentities: [idCur, idClose],
+                currentIdentity: idCur, lastSwitchAt: nil, now: now
+            )
+            if case .hold(let reason, _, _, _) = dMargin, case .withinMargin = reason {
+            } else { check(false, "expected hold(.withinMargin), got \(dMargin)") }
+
+            // 2) Strong leader (+12pt) inside 15-min cooldown -> hold(.inCooldown); after cooldown -> switchTo(.betterLeader)
+            var samplesStrong = samplesMargin
+            for i in 0..<4 {
+                samplesStrong.append(makeSample(ts: now - Double(i + 1) * 1800, uid: "p1", node: "Strong", bytes: 20 * 1_048_576, score: 94.0))
+            }
+            samplesStrong.append(makeSample(ts: now - 300, uid: "p1", node: "Fluke", bytes: 20 * 1_048_576, score: 99.0))
+            let s24s = telemetryComputeSummaries(samples: samplesStrong, healthEvents: [], window: .hours24, now: now)
+            let s7s = telemetryComputeSummaries(samples: samplesStrong, healthEvents: [], window: .days7, now: now)
+            let dCool = telemetryEvaluatePatrolAutoSwitch(
+                summaries24h: s24s, summaries7d: s7s,
+                availableIdentities: [idCur, idClose, idStrong, idFluke],
+                currentIdentity: idCur, lastSwitchAt: now - 300, now: now
+            )
+            if case .hold(let reason, let best, _, _) = dCool, case .inCooldown = reason {
+                check(best == idStrong, "qualified Strong must beat single-sample Fluke, got \(String(describing: best))")
+            } else { check(false, "expected hold(.inCooldown), got \(dCool)") }
+
+            let dSwitch = telemetryEvaluatePatrolAutoSwitch(
+                summaries24h: s24s, summaries7d: s7s,
+                availableIdentities: [idCur, idClose, idStrong, idFluke],
+                currentIdentity: idCur, lastSwitchAt: now - 1000, now: now
+            )
+            if case .switchTo(let cand, _, _, let reason) = dSwitch, case .betterLeader = reason {
+                check(cand == idStrong, "expected switch to Strong, got \(cand)")
+            } else { check(false, "expected switchTo(.betterLeader), got \(dSwitch)") }
+
+            // 3) Degraded current node (active health failures) bypasses BOTH margin AND cooldown
+            let badHealth = [
+                TelemetryHealthEvent(timestamp: now - 120, profileUID: "p1", nodeName: "Cur", groupName: "Proxy", ok: false, delayMilliseconds: nil, failureKind: "probe_failed"),
+                TelemetryHealthEvent(timestamp: now - 60, profileUID: "p1", nodeName: "Cur", groupName: "Proxy", ok: false, delayMilliseconds: nil, failureKind: "probe_failed"),
+            ]
+            let s24d = telemetryComputeSummaries(samples: samplesMargin, healthEvents: badHealth, window: .hours24, now: now)
+            let s7d = telemetryComputeSummaries(samples: samplesMargin, healthEvents: badHealth, window: .days7, now: now)
+            let dDegraded = telemetryEvaluatePatrolAutoSwitch(
+                summaries24h: s24d, summaries7d: s7d,
+                availableIdentities: [idCur, idClose],
+                currentIdentity: idCur, lastSwitchAt: now - 10, now: now
+            )
+            if case .switchTo(let cand, _, _, .currentDegraded) = dDegraded {
+                check(cand == idClose, "expected degraded bypass switch to Close, got \(cand)")
+            } else { check(false, "expected switchTo(.currentDegraded), got \(dDegraded)") }
+
+            // 4) Failover candidate selection: same-profile scored > cross-profile scored > untested same-profile, excludes sick & failing, honors 60s cooldown
+            var samplesFail = samplesStrong
+            for i in 0..<4 {
+                samplesFail.append(makeSample(ts: now - Double(i + 1) * 1800, uid: "p2", node: "CrossTop", bytes: 20 * 1_048_576, score: 97.0))
+                samplesFail.append(makeSample(ts: now - Double(i + 1) * 1800, uid: "p1", node: "Sick", bytes: 20 * 1_048_576, score: 96.0))
+            }
+            let sickHealth = [
+                TelemetryHealthEvent(timestamp: now - 180, profileUID: "p1", nodeName: "Sick", groupName: "Proxy", ok: false, delayMilliseconds: nil, failureKind: "probe_failed"),
+            ]
+            let s24f = telemetryComputeSummaries(samples: samplesFail, healthEvents: sickHealth, window: .hours24, now: now)
+            let s7f = telemetryComputeSummaries(samples: samplesFail, healthEvents: sickHealth, window: .days7, now: now)
+            let fCands = telemetrySelectFailoverCandidates(
+                failingIdentity: idCur,
+                sameProfileCandidates: [idCur, idSick, idClose, idStrong],
+                crossProfileCandidates: [idCross],
+                summaries24h: s24f, summaries7d: s7f,
+                lastFailoverAt: nil, now: now
+            )
+            check(fCands == [idStrong, idClose, idCross], "unexpected failover order: \(fCands)")
+            let fCool = telemetrySelectFailoverCandidates(
+                failingIdentity: idCur,
+                sameProfileCandidates: [idCur, idClose, idStrong],
+                crossProfileCandidates: [idCross],
+                summaries24h: s24f, summaries7d: s7f,
+                lastFailoverAt: now - 20, now: now
+            )
+            check(fCool.isEmpty, "failover cooldown must suppress rapid retry")
+
         default:
             check(false, "unknown action \(action)")
         }
@@ -525,6 +619,9 @@ class TelemetryHistoryTests(unittest.TestCase):
         self.run_action({'action': 'home_env_override'}, env_override={'HOME': str(home_dir)})
         expected = home_dir / 'Library' / 'Application Support' / 'local.clashverge.multispeedhelper' / 'telemetry-v1.sqlite'
         self.assertTrue(expected.exists())
+
+    def test_autopilot_hysteresis_and_failover(self):
+        self.run_action({'action': 'autopilot_hysteresis_and_failover'})
 
 
 if __name__ == '__main__':

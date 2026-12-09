@@ -705,6 +705,290 @@ def telemetry_select_patrol_identities(
     )
 
 
+@dataclass(frozen=True)
+class TelemetryAutopilotPolicy:
+    lead_margin_points: float = 5.0
+    cooldown_seconds: float = 900.0
+    min_candidate_score: float = 35.0
+    degraded_score_threshold: float = 45.0
+    degraded_health_penalty_threshold: float = 5.0
+    failover_cooldown_seconds: float = 60.0
+    failover_max_candidates: int = 3
+    recent_health_failure_window_seconds: float = 600.0
+
+
+@dataclass(frozen=True)
+class TelemetryAutopilotDecision:
+    action: str  # "switch" or "hold"
+    reason: str  # better_leader, current_degraded, current_unscored, already_best, within_margin, in_cooldown, no_qualified_candidate
+    candidate: tuple | None = None
+    best_score: float | None = None
+    current_score: float | None = None
+    margin: float | None = None
+    cooldown_remaining_seconds: float | None = None
+
+
+def _build_blended_map(summaries_24h, summaries_7d):
+    by_24 = {s.identity: s for s in summaries_24h if s.success_count > 0}
+    by_7 = {s.identity: s for s in summaries_7d if s.success_count > 0}
+    blended = {}
+    for ident in set(by_24) | set(by_7):
+        s24 = by_24.get(ident)
+        s7 = by_7.get(ident)
+        if s24 is not None and s7 is not None:
+            score = 0.65 * s24.long_term_score + 0.35 * s7.long_term_score
+            t24, t7 = s24.last_health_check_at, s7.last_health_check_at
+            if t24 is not None and t7 is not None:
+                if t24 >= t7:
+                    last_hc, last_ok = t24, s24.last_health_ok
+                else:
+                    last_hc, last_ok = t7, s7.last_health_ok
+            elif t24 is not None:
+                last_hc, last_ok = t24, s24.last_health_ok
+            else:
+                last_hc, last_ok = t7, s7.last_health_ok
+            blended[ident] = {
+                "identity": ident,
+                "score": score,
+                "qualified": bool(s7.is_qualified or s24.is_qualified),
+                "penalty": max(s24.health_penalty, s7.health_penalty),
+                "last_health_ok": last_ok,
+                "last_health_check_at": last_hc,
+                "weighted_availability": max(s24.weighted_availability_rate, s7.weighted_availability_rate),
+                "median_speed": s24.weighted_median_speed_bps,
+            }
+        else:
+            s = s24 or s7
+            blended[ident] = {
+                "identity": ident,
+                "score": s.long_term_score,
+                "qualified": bool(s.is_qualified),
+                "penalty": s.health_penalty,
+                "last_health_ok": s.last_health_ok,
+                "last_health_check_at": s.last_health_check_at,
+                "weighted_availability": s.weighted_availability_rate,
+                "median_speed": s.weighted_median_speed_bps,
+            }
+    return blended
+
+
+def _has_recent_health_failure(last_health_ok, last_health_check_at, now, window_seconds):
+    if last_health_ok is not False:
+        return False
+    if last_health_check_at is None or not math.isfinite(last_health_check_at):
+        return True
+    return (now - last_health_check_at) < window_seconds
+
+
+def telemetry_evaluate_patrol_auto_switch(
+    summaries_24h,
+    summaries_7d,
+    available_identities,
+    current_identity,
+    last_switch_at,
+    now=None,
+    policy=None,
+):
+    now_ts = time.time() if now is None else float(now)
+    pol = policy or TelemetryAutopilotPolicy()
+    avail = set(available_identities)
+    blended = _build_blended_map(summaries_24h, summaries_7d)
+    current_entry = blended.get(current_identity) if current_identity is not None else None
+    current_score = current_entry["score"] if current_entry is not None else None
+
+    eligible_raw = []
+    for ident in avail:
+        item = blended.get(ident)
+        if item is None:
+            continue
+        if item["score"] < pol.min_candidate_score or item["penalty"] > 0.0:
+            continue
+        if _has_recent_health_failure(
+            item["last_health_ok"], item["last_health_check_at"], now_ts, pol.recent_health_failure_window_seconds
+        ):
+            continue
+        if item["weighted_availability"] < 0.5:
+            continue
+        eligible_raw.append(item)
+
+    qualified_pool = [x for x in eligible_raw if x["qualified"]]
+    pool = qualified_pool if qualified_pool else eligible_raw
+    pool.sort(key=lambda x: (-round(x["score"], 9), 0 if x["qualified"] else 1, -round(x["median_speed"], 6), x["identity"]))
+
+    if not pool:
+        return TelemetryAutopilotDecision(
+            action="hold",
+            reason="no_qualified_candidate",
+            candidate=None,
+            best_score=None,
+            current_score=current_score,
+        )
+
+    best = pool[0]
+    if current_identity is not None and current_identity == best["identity"]:
+        return TelemetryAutopilotDecision(
+            action="hold",
+            reason="already_best",
+            candidate=best["identity"],
+            best_score=best["score"],
+            current_score=current_score if current_score is not None else best["score"],
+        )
+
+    current_degraded = False
+    if current_entry is not None:
+        current_degraded = (
+            current_entry["penalty"] >= pol.degraded_health_penalty_threshold
+            or current_entry["score"] < pol.degraded_score_threshold
+            or _has_recent_health_failure(
+                current_entry["last_health_ok"],
+                current_entry["last_health_check_at"],
+                now_ts,
+                pol.recent_health_failure_window_seconds,
+            )
+        )
+
+    if current_degraded:
+        return TelemetryAutopilotDecision(
+            action="switch",
+            reason="current_degraded",
+            candidate=best["identity"],
+            best_score=best["score"],
+            current_score=current_score,
+            margin=(best["score"] - current_score) if current_score is not None else None,
+        )
+
+    if current_score is not None:
+        delta = best["score"] - current_score
+        if delta < pol.lead_margin_points:
+            return TelemetryAutopilotDecision(
+                action="hold",
+                reason="within_margin",
+                candidate=best["identity"],
+                best_score=best["score"],
+                current_score=current_score,
+                margin=delta,
+            )
+        if last_switch_at is not None and math.isfinite(last_switch_at) and (now_ts - last_switch_at) < pol.cooldown_seconds:
+            return TelemetryAutopilotDecision(
+                action="hold",
+                reason="in_cooldown",
+                candidate=best["identity"],
+                best_score=best["score"],
+                current_score=current_score,
+                margin=delta,
+                cooldown_remaining_seconds=max(0.0, pol.cooldown_seconds - (now_ts - last_switch_at)),
+            )
+        return TelemetryAutopilotDecision(
+            action="switch",
+            reason="better_leader",
+            candidate=best["identity"],
+            best_score=best["score"],
+            current_score=current_score,
+            margin=delta,
+        )
+
+    if last_switch_at is not None and math.isfinite(last_switch_at) and (now_ts - last_switch_at) < pol.cooldown_seconds:
+        return TelemetryAutopilotDecision(
+            action="hold",
+            reason="in_cooldown",
+            candidate=best["identity"],
+            best_score=best["score"],
+            current_score=None,
+            cooldown_remaining_seconds=max(0.0, pol.cooldown_seconds - (now_ts - last_switch_at)),
+        )
+    return TelemetryAutopilotDecision(
+        action="switch",
+        reason="current_unscored",
+        candidate=best["identity"],
+        best_score=best["score"],
+        current_score=None,
+    )
+
+
+def telemetry_select_failover_candidates(
+    failing_identity,
+    same_profile_candidates,
+    cross_profile_candidates=(),
+    summaries_24h=(),
+    summaries_7d=(),
+    live_scores=None,
+    last_failover_at=None,
+    now=None,
+    policy=None,
+):
+    now_ts = time.time() if now is None else float(now)
+    pol = policy or TelemetryAutopilotPolicy()
+    if last_failover_at is not None and math.isfinite(last_failover_at) and (now_ts - last_failover_at) < pol.failover_cooldown_seconds:
+        return ()
+    blended = _build_blended_map(summaries_24h, summaries_7d)
+    live = live_scores or {}
+
+    def is_healthy(ident):
+        if ident == failing_identity:
+            return False
+        item = blended.get(ident)
+        if item is not None:
+            if item["penalty"] >= pol.degraded_health_penalty_threshold:
+                return False
+            if _has_recent_health_failure(
+                item["last_health_ok"], item["last_health_check_at"], now_ts, pol.recent_health_failure_window_seconds
+            ):
+                return False
+        return True
+
+    def eff_score(ident):
+        item = blended.get(ident)
+        if item is not None:
+            return item["score"]
+        lv = live.get(ident)
+        if lv is not None and math.isfinite(lv) and lv > 0:
+            return float(lv)
+        return None
+
+    def rank_scored(candidates):
+        seen = set()
+        scored = []
+        for offset, ident in enumerate(candidates):
+            if ident in seen:
+                continue
+            seen.add(ident)
+            if not is_healthy(ident):
+                continue
+            sc = eff_score(ident)
+            if sc is None or sc < pol.min_candidate_score:
+                continue
+            scored.append((-round(sc, 9), offset, ident))
+        scored.sort()
+        return [item[2] for item in scored]
+
+    picked = []
+    picked_set = set()
+    limit = max(1, int(pol.failover_max_candidates))
+    for ident in rank_scored(same_profile_candidates):
+        if len(picked) >= limit:
+            break
+        if ident not in picked_set:
+            picked_set.add(ident)
+            picked.append(ident)
+    for ident in rank_scored(cross_profile_candidates):
+        if len(picked) >= limit:
+            break
+        if ident not in picked_set:
+            picked_set.add(ident)
+            picked.append(ident)
+    for ident in same_profile_candidates:
+        if len(picked) >= limit:
+            break
+        if ident in picked_set or not is_healthy(ident):
+            continue
+        sc = eff_score(ident)
+        if sc is not None and sc < pol.min_candidate_score:
+            continue
+        picked_set.add(ident)
+        picked.append(ident)
+    return tuple(picked)
+
+
 def _is_reparse(path):
     if os.name != "nt":
         return path.is_symlink()
@@ -999,6 +1283,60 @@ class TelemetryHistoryStore:
             effective_now = self.now_provider() if now is None else float(now)
             cutoff = effective_now - self.retention_days * 86400.0
             return telemetry_patrol_bytes_used_today(self._load_samples_locked(cutoff), now=effective_now)
+
+    def evaluate_patrol_auto_switch(
+        self,
+        available_identities,
+        current_identity,
+        last_switch_at,
+        now=None,
+        policy=None,
+    ):
+        with self._lock:
+            effective_now = self.now_provider() if now is None else float(now)
+            cutoff = effective_now - self.retention_days * 86400.0
+            samples = self._load_samples_locked(cutoff)
+            health = self._load_health_events_locked(cutoff)
+            s24 = telemetry_compute_summaries(samples, health, window="24h", now=effective_now)
+            s7 = telemetry_compute_summaries(samples, health, window="7d", now=effective_now)
+            return telemetry_evaluate_patrol_auto_switch(
+                s24,
+                s7,
+                available_identities,
+                current_identity,
+                last_switch_at,
+                now=effective_now,
+                policy=policy,
+            )
+
+    def select_failover_candidates(
+        self,
+        failing_identity,
+        same_profile_candidates,
+        cross_profile_candidates=(),
+        live_scores=None,
+        last_failover_at=None,
+        now=None,
+        policy=None,
+    ):
+        with self._lock:
+            effective_now = self.now_provider() if now is None else float(now)
+            cutoff = effective_now - self.retention_days * 86400.0
+            samples = self._load_samples_locked(cutoff)
+            health = self._load_health_events_locked(cutoff)
+            s24 = telemetry_compute_summaries(samples, health, window="24h", now=effective_now)
+            s7 = telemetry_compute_summaries(samples, health, window="7d", now=effective_now)
+            return telemetry_select_failover_candidates(
+                failing_identity,
+                same_profile_candidates,
+                cross_profile_candidates=cross_profile_candidates,
+                summaries_24h=s24,
+                summaries_7d=s7,
+                live_scores=live_scores,
+                last_failover_at=last_failover_at,
+                now=effective_now,
+                policy=policy,
+            )
 
     def health_state(self, profile_uid, node_name, now=None):
         with self._lock:
