@@ -260,11 +260,12 @@ extension MultiAppDelegate {
             let descDir = (scoreCol.headerCell as? MultiTableHeaderCell)?.sortDirection
             tableView(resultTable, didClick: scoreCol)
             let ascDir = (scoreCol.headerCell as? MultiTableHeaderCell)?.sortDirection
-            clearSortColumn()
-            let clearedDir = (scoreCol.headerCell as? MultiTableHeaderCell)?.sortDirection
-            check("table header displays and clears sort direction indicator",
-                  descDir == -1 && ascDir == 1 && clearedDir == 0 && sortColumnIdentifier == nil,
-                  "desc=\(String(describing: descDir)) asc=\(String(describing: ascDir)) cleared=\(String(describing: clearedDir))")
+            tableView(resultTable, didClick: scoreCol)
+            let thirdClickDir = (scoreCol.headerCell as? MultiTableHeaderCell)?.sortDirection
+            let thirdClickReset = (sortColumnIdentifier == nil && thirdClickDir == 0)
+            check("table header 3-state sort cycle displays, reverses, and resets to default rank",
+                  descDir == -1 && ascDir == 1 && thirdClickReset,
+                  "desc=\(String(describing: descDir)) asc=\(String(describing: ascDir)) third=\(String(describing: thirdClickDir))")
         } else {
             check("table header displays and clears sort direction indicator", false, "missing score column")
         }

@@ -1949,23 +1949,47 @@ $("topn").onchange = () => {
   if (Number.isInteger(n) && n >= 1 && n <= 2000) persistPreferences({top_n: n});
 };
 for (const button of document.querySelectorAll("button[data-sort]")) {
+  button.title = "点击排序：默认方向 → 反序 → 恢复综合排榜";
   button.onclick = () => {
     if (state.running) return;
     const column = button.dataset.sort;
-    sortAscending = sortColumn === column ? !sortAscending : ["name", "profile", "node_type", "state", "latency", "loss", "jitter"].includes(column);
-    sortColumn = column;
+    const defaultAsc = ["name", "profile", "node_type", "state", "latency", "loss", "jitter"].includes(column);
+    if (sortColumn === column) {
+      if (sortAscending === defaultAsc) {
+        sortAscending = !defaultAsc;
+      } else {
+        sortColumn = "score";
+        sortAscending = false;
+      }
+    } else {
+      sortColumn = column;
+      sortAscending = defaultAsc;
+    }
     for (const other of document.querySelectorAll("button[data-sort]")) other.parentElement.removeAttribute("aria-sort");
-    button.parentElement.setAttribute("aria-sort", sortAscending ? "ascending" : "descending");
+    const activeBtn = document.querySelector(`button[data-sort="${sortColumn}"]`);
+    if (activeBtn) activeBtn.parentElement.setAttribute("aria-sort", sortAscending ? "ascending" : "descending");
     renderRows();
   };
 }
 for (const button of document.querySelectorAll("button[data-hsort]")) {
+  button.title = "点击排序：默认方向 → 反序 → 恢复长效排榜";
   button.onclick = () => {
     const column = button.dataset.hsort;
-    historySortAscending = historySortColumn === column ? !historySortAscending : ["rank", "name", "profile", "node_type", "weighted_median_latency_ms"].includes(column);
-    historySortColumn = column;
+    const defaultAsc = ["rank", "name", "profile", "node_type", "weighted_median_latency_ms"].includes(column);
+    if (historySortColumn === column) {
+      if (historySortAscending === defaultAsc) {
+        historySortAscending = !defaultAsc;
+      } else {
+        historySortColumn = "rank";
+        historySortAscending = false;
+      }
+    } else {
+      historySortColumn = column;
+      historySortAscending = defaultAsc;
+    }
     for (const other of document.querySelectorAll("button[data-hsort]")) other.parentElement.removeAttribute("aria-sort");
-    button.parentElement.setAttribute("aria-sort", historySortAscending ? "ascending" : "descending");
+    const activeBtn = document.querySelector(`button[data-hsort="${historySortColumn}"]`);
+    if (activeBtn) activeBtn.parentElement.setAttribute("aria-sort", historySortAscending ? "ascending" : "descending");
     renderHistoryRows();
   };
 }

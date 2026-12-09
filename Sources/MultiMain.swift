@@ -3244,6 +3244,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         col.title = title; col.width = width; col.minWidth = minWidth
         if let maxWidth = maxWidth { col.maxWidth = maxWidth }
         col.headerCell.alignment = align
+        if id != "check" {
+            col.headerToolTip = "点击排序：默认方向 → 反向 → 恢复综合排榜"
+        }
         table.addTableColumn(col)
     }
     private func buildWindow() {
@@ -5507,21 +5510,33 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let id = tableColumn.identifier.rawValue
         guard ["rank", "profile", "node", "type", "speed", "latency", "failure", "jitter", "score"].contains(id) else { return }
         if viewMode == .history {
+            let defaultAsc = ["rank", "profile", "node", "type", "latency"].contains(id)
             if historySortColumn == id {
-                historySortAscending.toggle()
+                if historySortAscending == defaultAsc {
+                    historySortAscending = !defaultAsc
+                } else {
+                    historySortColumn = nil
+                    historySortAscending = false
+                }
             } else {
                 historySortColumn = id
-                historySortAscending = ["rank", "profile", "node", "type", "latency"].contains(id)
+                historySortAscending = defaultAsc
             }
             syncSortHeaderIndicators()
             reloadVisibleHistoryRows()
             return
         }
+        let defaultAsc = ["rank", "profile", "node", "type", "latency", "failure", "jitter"].contains(id)
         if sortColumnIdentifier == id {
-            sortColumnAscending.toggle()
+            if sortColumnAscending == defaultAsc {
+                sortColumnAscending = !defaultAsc
+            } else {
+                sortColumnIdentifier = nil
+                sortColumnAscending = false
+            }
         } else {
             sortColumnIdentifier = id
-            sortColumnAscending = ["rank", "profile", "node", "type", "latency", "failure", "jitter"].contains(id)
+            sortColumnAscending = defaultAsc
         }
         syncSortHeaderIndicators()
         reloadVisibleRows()
