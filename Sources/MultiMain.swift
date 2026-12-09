@@ -1633,6 +1633,8 @@ final class MultiResultRowView: NSTableRowView {
 final class MultiTableView: NSTableView {
     var onSpaceKey: (() -> Bool)?
     var onCopyKey: (() -> Bool)?
+    var onReturnKey: (() -> Bool)?
+    var onEscapeKey: (() -> Bool)?
     private var hoverTrackingArea: NSTrackingArea?
     private var hoveredRowIndex: Int = -1
 
@@ -1676,8 +1678,15 @@ final class MultiTableView: NSTableView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 49 && event.modifierFlags.intersection([.command, .option, .control]).isEmpty {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if event.keyCode == 49 && mods.subtracting([.shift]).isEmpty {
             if onSpaceKey?() == true { return }
+        }
+        if (event.keyCode == 36 || event.keyCode == 76) && mods.isEmpty {
+            if onReturnKey?() == true { return }
+        }
+        if event.keyCode == 53 && mods.isEmpty {
+            if onEscapeKey?() == true { return }
         }
         if event.modifierFlags.contains(.command),
            event.charactersIgnoringModifiers?.lowercased() == "c" {
@@ -2495,6 +2504,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let patrolButton = MultiClearGlassButton(title: "开启巡检", style: .clearSecondary, height: 22, hPadding: 9, fontSize: 11)
     private let patrolInfoButton = MultiClearGlassButton(title: "", symbol: "questionmark.circle", style: .clearSubtle, height: 20, hPadding: 5, fontSize: 11)
     private var patrolInfoPopover: NSPopover?
+    private var shortcutsPopover: NSPopover?
     private let patrolStatusLabel = NSTextField(labelWithString: "今日 0/80 MiB")
     private let healthStatusLabel = NSTextField(labelWithString: "● 活跃探测 待命")
     private let healthStatusPill = MultiClearFrostedSurface(style: .clearSubtle, cornerRadius: 14, isCapsule: true)
@@ -2808,6 +2818,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let actionMenuItem = NSMenuItem()
         mainMenu.addItem(actionMenuItem)
         let actionMenu = NSMenu(title: "操作")
+        let startMenuItem = NSMenuItem(title: "开始测速", action: #selector(startManual(_:)), keyEquivalent: "\r")
+        startMenuItem.keyEquivalentModifierMask = [.command]
+        startMenuItem.target = self
+        actionMenu.addItem(startMenuItem)
         let probeMenuItem = NSMenuItem(title: "秒测延迟（0 流量）", action: #selector(startInstantProbe(_:)), keyEquivalent: "P")
         probeMenuItem.target = self
         actionMenu.addItem(probeMenuItem)
@@ -2817,6 +2831,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let stopMenuItem = NSMenuItem(title: "停止当前任务", action: #selector(stop(_:)), keyEquivalent: ".")
         stopMenuItem.target = self
         actionMenu.addItem(stopMenuItem)
+        actionMenu.addItem(NSMenuItem.separator())
+        let jumpActiveItem = NSMenuItem(title: "定位当前使用节点", action: #selector(jumpToActiveClashNode(_:)), keyEquivalent: "j")
+        jumpActiveItem.target = self
+        actionMenu.addItem(jumpActiveItem)
         let exportFileMenuItem = NSMenuItem(title: "导出 TSV 文件…", action: #selector(exportTSVFile(_:)), keyEquivalent: "E")
         exportFileMenuItem.target = self
         actionMenu.addItem(exportFileMenuItem)
@@ -2837,6 +2855,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let windowMenu = NSMenu(title: "窗口")
         windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(NSMenuItem.separator())
+        let shortcutsItem = NSMenuItem(title: "快捷键速查", action: #selector(toggleShortcutsPopover(_:)), keyEquivalent: "/")
+        shortcutsItem.target = self
+        windowMenu.addItem(shortcutsItem)
         windowMenuItem.submenu = windowMenu
         NSApp.mainMenu = mainMenu
     }
@@ -3088,7 +3110,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     func applicationWillTerminate(_ notification: Notification) { closeApp() }
     private func closeApp() {
         guard !closed else { return }
-        closed = true; patrolInfoPopover?.close(); patrolInfoPopover = nil; timer?.invalidate(); timer = nil; uiMotionTimer?.invalidate(); uiMotionTimer = nil
+        closed = true; patrolInfoPopover?.close(); patrolInfoPopover = nil; shortcutsPopover?.close(); shortcutsPopover = nil; timer?.invalidate(); timer = nil; uiMotionTimer?.invalidate(); uiMotionTimer = nil
         healthProbeTimer?.invalidate(); healthProbeTimer = nil
         clearHistoryConfirmTimer?.invalidate(); clearHistoryConfirmTimer = nil
         stopTestingMotionTimer()
@@ -3294,7 +3316,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         filterValidButton.tag = 1; filterValidButton.target = self; filterValidButton.action = #selector(statusFilterChanged(_:))
         filterTestingButton.tag = 2; filterTestingButton.target = self; filterTestingButton.action = #selector(statusFilterChanged(_:))
         filterFailedButton.tag = 3; filterFailedButton.target = self; filterFailedButton.action = #selector(statusFilterChanged(_:))
-        startButton.target = self; startButton.action = #selector(startManual(_:)); startButton.keyEquivalent = "\r"
+        startButton.target = self; startButton.action = #selector(startManual(_:)); startButton.keyEquivalent = "\r"; startButton.keyEquivalentModifierMask = [.command]
+        startButton.toolTip = "开始测速所有已勾选节点（快捷键 ⌘↩）"
         stopButton.target = self; stopButton.action = #selector(stop(_:))
         copyButton.target = self; copyButton.action = #selector(exportTSVFile(_:))
         copyButton.toolTip = "保存为 UTF-8 TSV 文件并同步复制到剪贴板（快捷键 ⌘⇧E；仅复制可用 ⌘⇧C）"
@@ -3851,6 +3874,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         resultTable.target = self; resultTable.doubleAction = #selector(doubleClickResultRow(_:))
         resultTable.onSpaceKey = { [weak self] in self?.toggleSelectedRowWithSpace() ?? false }
         resultTable.onCopyKey = { [weak self] in self?.copySelectedRowWithShortcut() ?? false }
+        resultTable.onReturnKey = { [weak self] in self?.activateSelectedRowWithReturn() ?? false }
+        resultTable.onEscapeKey = { [weak self] in self?.handleTableEscapeKey() ?? false }
         rowMenu.removeAllItems()
         rowMenu.autoenablesItems = false
         rowMenu.delegate = self
@@ -4245,6 +4270,146 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         当前状态：\(stateLine)（今日 \(usedMiB)/\(quotaMiB) MiB）
         """
     }
+    @objc private func toggleShortcutsPopover(_ sender: Any?) {
+        if let existing = shortcutsPopover, existing.isShown {
+            existing.performClose(sender)
+            return
+        }
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.animates = !MultiPalette.reducesMotion
+        let vc = NSViewController()
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 344, height: 292))
+        let titleLbl = label("键盘快捷键速查", size: 13, weight: .semibold, color: MultiPalette.text)
+        let rowsData: [(String, String)] = [
+            ("⌘⇧P", "0 流量秒测延迟（快速排清死节点）"),
+            ("⌘⇧L", "智能两段 / 三段优选"),
+            ("⌘↩", "开始测速所有已勾选节点"),
+            ("⌘.", "停止当前测速或探活"),
+            ("⌘F", "聚焦节点搜索框（支持空格多关键词）"),
+            ("⌘J", "定位并高亮当前正在使用的节点"),
+            ("⌘1 / ⌘2", "切换「实时测速」与「长效优选」"),
+            ("Space / ↩", "勾选当前行 / 切换至当前选中节点"),
+            ("Esc", "清除当前搜索、地区或状态筛选"),
+            ("⌘⇧E / ⌘⇧C", "导出 TSV 文件 / 复制 TSV 到剪贴板"),
+            ("⌥ 点击订阅", "独选单个订阅（再次 ⌥ 点击恢复全选）")
+        ]
+        var stackItems: [NSView] = [titleLbl]
+        for (keys, desc) in rowsData {
+            let kLbl = NSTextField(labelWithString: keys)
+            kLbl.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
+            kLbl.textColor = MultiPalette.accent
+            kLbl.widthAnchor.constraint(equalToConstant: 78).isActive = true
+            let dLbl = label(desc, size: 11.5, weight: .regular, color: MultiPalette.muted)
+            stackItems.append(row([kLbl, dLbl, spacer()], spacing: 8))
+        }
+        let stack = NSStackView(views: stackItems)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            stack.widthAnchor.constraint(equalToConstant: 316)
+        ])
+        root.layoutSubtreeIfNeeded()
+        pop.contentSize = NSSize(width: 344, height: max(220, stack.fittingSize.height + 24))
+        vc.view = root
+        pop.contentViewController = vc
+        shortcutsPopover = pop
+        let anchor: NSView = (sender as? NSView) ?? copyButton
+        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+    }
+
+    @objc private func jumpToActiveClashNode(_ sender: Any?) {
+        guard !closed else { return }
+        guard let activeId = activeClashNodeIdentity() else {
+            status.stringValue = "当前策略组未检测到活跃节点，请先刷新策略组。"
+            return
+        }
+        let activeNodeStr = String(decoding: activeId.node, as: UTF8.self)
+        let activeDisplay = multiDisplayNodeName(activeNodeStr)
+        if viewMode == .history {
+            let targetKey = TelemetryIdentity(profile: activeId.profile, node: activeId.node)
+            var visIdx = historyVisibleIndices.firstIndex { historySummaries[$0].identity == targetKey }
+            if visIdx == nil, historySummaries.contains(where: { $0.identity == targetKey }) {
+                historySearch.stringValue = ""
+                historyRegionFilter = nil
+                historySelectedOnly = false
+                reloadVisibleHistoryRows()
+                updateControls()
+                visIdx = historyVisibleIndices.firstIndex { historySummaries[$0].identity == targetKey }
+            }
+            guard let rowIdx = visIdx else {
+                status.stringValue = "长效优选榜（\(historyWindow.title)）中暂无当前节点「\(activeDisplay)」的记录。"
+                return
+            }
+            resultTable.selectRowIndexes(IndexSet(integer: rowIdx), byExtendingSelection: false)
+            resultTable.scrollRowToVisible(rowIdx)
+            (resultTable.rowView(atRow: rowIdx, makeIfNecessary: false) as? MultiResultRowView)?.triggerFlash(success: true)
+            updateHistoryChampionCard()
+            status.stringValue = "已定位到当前使用节点：\(activeDisplay)。"
+            return
+        }
+        var visIdx = visibleRows.firstIndex { rows[$0].identity == activeId }
+        if visIdx == nil, rows.contains(where: { $0.identity == activeId }) {
+            nodeSearch.stringValue = ""
+            activeRegionFilter = nil
+            statusFilter = .all
+            reloadVisibleRows(preserving: activeId)
+            updateControls()
+            visIdx = visibleRows.firstIndex { rows[$0].identity == activeId }
+        }
+        guard let rowIdx = visIdx else {
+            status.stringValue = "当前使用节点「\(activeDisplay)」不在已勾选订阅中。"
+            return
+        }
+        resultTable.selectRowIndexes(IndexSet(integer: rowIdx), byExtendingSelection: false)
+        resultTable.scrollRowToVisible(rowIdx)
+        (resultTable.rowView(atRow: rowIdx, makeIfNecessary: false) as? MultiResultRowView)?.triggerFlash(success: true)
+        updateChampionCard()
+        status.stringValue = "已定位到当前使用节点：\(activeDisplay)。"
+    }
+
+    private func activateSelectedRowWithReturn() -> Bool {
+        guard !busy, !groupRefreshInFlight, !closed else { return false }
+        let selectedRow = resultTable.selectedRow
+        let valid = (viewMode == .history) ? historyVisibleIndices.indices.contains(selectedRow) : visibleRows.indices.contains(selectedRow)
+        guard selectedRow >= 0, valid else { return false }
+        switchSelectedResult(nil)
+        return true
+    }
+
+    private func handleTableEscapeKey() -> Bool {
+        guard !busy, !closed else { return false }
+        if viewMode == .history {
+            let hasFilter = !historySearch.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                historyRegionFilter != nil || historySelectedOnly
+            guard hasFilter else { return false }
+            historySearch.stringValue = ""
+            historyRegionFilter = nil
+            historySelectedOnly = false
+            reloadVisibleHistoryRows()
+            updateControls()
+            status.stringValue = "已重置长效优选榜筛选条件。"
+            return true
+        }
+        let hasFilter = !nodeSearch.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            activeRegionFilter != nil || statusFilter != .all
+        guard hasFilter else { return false }
+        nodeSearch.stringValue = ""
+        activeRegionFilter = nil
+        statusFilter = .all
+        reloadVisibleRows()
+        updateControls()
+        status.stringValue = "已重置搜索、地区与状态筛选。"
+        return true
+    }
+
     @objc private func togglePatrolInfoPopover(_ sender: Any?) {
         if let existing = patrolInfoPopover, existing.isShown {
             existing.performClose(sender)

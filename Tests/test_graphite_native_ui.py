@@ -525,6 +525,17 @@ extension MultiAppDelegate {
         check("multiVisibleRows supports multi-token search across node, protocol, and region",
               multiVisibleRows(probedRows, query: "hk trojan").count == 1 &&
               multiVisibleRows(probedRows, query: "美国 vless").count == 1)
+        check("startButton requires Cmd+Return instead of bare Return",
+              startButton.keyEquivalent == "\r" && startButton.keyEquivalentModifierMask == [.command])
+        nodeSearch.stringValue = "nomatch_r8"
+        reloadVisibleRows()
+        let escCleared = handleTableEscapeKey()
+        check("Esc clears active search/region/status filters on live table",
+              escCleared && nodeSearch.stringValue.isEmpty && visibleRows.count == rows.count)
+        toggleShortcutsPopover(nil)
+        check("Cmd+/ shortcuts cheat-sheet popover opens cleanly",
+              shortcutsPopover != nil && shortcutsPopover?.isShown == true)
+        shortcutsPopover?.close(); shortcutsPopover = nil
         check("healthStatusPill supports native accessibilityPerformPress",
               healthStatusPill.accessibilityPerformPress())
         updateTrayMenu()
