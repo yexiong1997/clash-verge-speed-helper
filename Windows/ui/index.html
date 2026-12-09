@@ -32,7 +32,7 @@
           </div>
         </div>
         <div class="champion-bottom">
-          <div class="speed-readout"><small>下载速度</small><b id="best-speed">—</b></div>
+          <div class="speed-readout"><small id="best-speed-label">下载速度</small><b id="best-speed">—</b></div>
           <svg id="best-sparkline" class="champion-sparkline" viewBox="0 0 120 28" preserveAspectRatio="none" role="img" aria-label="下载吞吐曲线" hidden>
             <title id="best-sparkline-title">下载吞吐曲线</title>
             <defs>
@@ -93,6 +93,7 @@
         </div>
         <div id="history-tools" class="table-tools" hidden>
           <div class="win-pills" role="group" aria-label="历史时间窗"><button class="win-pill" data-hwin="24h">24小时</button><button class="win-pill active" data-hwin="7d">7天</button><button class="win-pill" data-hwin="30d">30天</button><button class="win-pill" data-hwin="peak">晚高峰</button></div>
+          <span class="tool-sep" aria-hidden="true"></span>
           <button id="history-selected-only" class="quiet toggle-pill" aria-pressed="false">仅已选订阅</button>
           <button id="history-select-all" class="quiet">全选</button>
           <button id="history-clear-sel" class="quiet">清空</button>

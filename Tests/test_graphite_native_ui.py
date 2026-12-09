@@ -499,6 +499,26 @@ extension MultiAppDelegate {
         patrolInfoPopover?.close(); patrolInfoPopover = nil
 
         rows = probedRows
+        updateChampionCard()
+        check("probed-only hero shows latency ms KPI instead of blank MiB/s",
+              champSpeedLabel.stringValue == "32.5" && champSpeedUnitLabel.stringValue == "ms · 0流量探活")
+        let dupA = ProfileOption(uid: "R6sr8ZCWP01", name: "赔钱机场", path: "/tmp/a.yaml", isCurrent: false)
+        let dupB = ProfileOption(uid: "R2akx42zN02", name: "赔钱机场", path: "/tmp/b.yaml", isCurrent: true)
+        let uniq = ProfileOption(uid: "RUU0aOuG03", name: "sub", path: "/tmp/c.yaml", isCurrent: false)
+        let savedRegistry = registry
+        registry = [dupA, dupB, uniq]
+        check("compactProfileName disambiguates duplicates with 4-char uid and strips uid on unique names",
+              compactProfileName(forProfileID: dupA.id) == "赔钱机场 · R6sr" &&
+              compactProfileName(forProfileID: dupB.id) == "赔钱机场 · R2ak" &&
+              compactProfileName(forProfileID: uniq.id) == "sub")
+        registry = savedRegistry
+        window.setContentSize(NSSize(width: 1080, height: 700))
+        updateCompactLayout()
+        rootView.layoutSubtreeIfNeeded()
+        check("patrolStatusLabel remains visible and compact at 1080px width",
+              !patrolStatusLabel.isHidden && patrolStatusLabel.stringValue.contains("MiB") && rootView.fittingSize.width <= 1080.0)
+        check("healthStatusPill supports native accessibilityPerformPress",
+              healthStatusPill.accessibilityPerformPress())
         updateTrayMenu()
         check("tray menu populates Top-3 quick-switch candidates from probed/scored rows",
               trayQuickSwitchMenuItem.isEnabled && trayQuickSwitchSubmenu.items.count == 2 &&

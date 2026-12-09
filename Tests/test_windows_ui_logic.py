@@ -1217,6 +1217,8 @@ process.stdin.on('end', () => {
         self.assertIn('id="region-strip"', html)
         self.assertIn('id="region-hint"', html)
         self.assertIn('id="select-filtered-btn"', html)
+        self.assertIn('id="best-speed-label"', html)
+        self.assertIn('class="tool-sep"', html)
         self.assertIn('id="uncheck-dead-btn"', html)
         self.assertIn('id="probe-btn"', html)
         self.assertIn('id="funnel-stepper"', html)
@@ -1225,6 +1227,10 @@ process.stdin.on('end', () => {
         self.assertIn(".score-alive", css)
         self.assertIn("--ease-out", css)
         self.assertIn("scale(0.97)", css)
+        self.assertIn(".is-probe-good", css)
+        app_js = (ROOT / "Windows/ui/app.js").read_text(encoding="utf-8")
+        self.assertIn("function compactProfileLabel(", app_js)
+        self.assertIn('"0流量探活延迟"', app_js)
         rows = [
             {"uid": "p1", "profile": "SubA", "name": "SG-Dead", "region": "SG", "state": "不可用",
              "eligible": True, "score": None, "speed": None, "latency": None, "jitter": None, "successes": None,

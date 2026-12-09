@@ -263,6 +263,9 @@ button.btn-copied{color:var(--ok);background:var(--ok-bg);border-color:var(--ok-
   padding-top:8px;border-top:1px solid var(--border-subtle);
 }
 .speed-readout{display:flex;align-items:baseline;gap:7px;min-width:0}
+#best-speed.is-muted{color:var(--text-muted)}
+#best-speed.is-probe-good{color:var(--ok)}
+.tool-sep{width:1px;height:14px;background:var(--border-subtle);flex-shrink:0}
 .speed-readout small{font-size:11px;color:var(--text-muted);white-space:nowrap}
 .speed-readout b{
   font-size:15px;font-weight:700;font-variant-numeric:tabular-nums;

@@ -482,6 +482,19 @@ function renderProfiles() {
   $("source-summary").textContent = `${state.profiles.filter(p => p.selected).length} / ${state.profiles.length} 个订阅已选择`;
 }
 
+function compactProfileLabel(uid, rawName) {
+  const profiles = state.profiles || [];
+  const nameCounts = {};
+  for (const p of profiles) nameCounts[p.name] = (nameCounts[p.name] || 0) + 1;
+  const matched = profiles.find(p => p.uid === uid);
+  if (matched) {
+    return nameCounts[matched.name] > 1 ? `${matched.name} · ${String(matched.uid || "").slice(0, 4)}` : matched.name;
+  }
+  const clean = String(rawName || "").replace(/\s+\[[^\]]+\]$/, "");
+  if (clean && uid && (nameCounts[clean] || 0) >= 1) return `${clean} · ${String(uid).slice(0, 4)}`;
+  return clean || rawName || uid || "";
+}
+
 function createRowEntry(row) {
   const tr = document.createElement("tr");
   tr.tabIndex = 0;
@@ -589,7 +602,7 @@ function updateRowEntry(entry, row, maxSpeed, isRankOne = false, isCurrent = fal
   const jitText = jitVal != null ? `${jitVal.toFixed(0)} ms` : "—";
   const values = [
     rankText,
-    row.profile,
+    compactProfileLabel(row.uid, row.profile),
     row.name,
     protoText,
     speedText,
@@ -896,8 +909,8 @@ function renderHistoryRows() {
     tr.append(tdName);
 
     const tdProf = document.createElement("td");
-    tdProf.textContent = s.profile;
-    tdProf.title = s.uid;
+    tdProf.textContent = compactProfileLabel(s.uid, s.profile);
+    tdProf.title = s.profile ? `${s.profile} [${s.uid}]` : s.uid;
     tr.append(tdProf);
 
     tr.append(makeBadgeCell((s.node_type || "—").toUpperCase(), "proto-badge"));
@@ -1118,6 +1131,15 @@ function lossTone(pct) {
 
 function updateChampion() {
   const eyebrow = $("best-eyebrow");
+  const speedLabelEl = $("best-speed-label");
+  const speedEl = $("best-speed");
+  const setSpeedReadoutStyle = (labelText, mode) => {
+    if (speedLabelEl) speedLabelEl.textContent = labelText;
+    if (speedEl) {
+      speedEl.classList.toggle("is-muted", mode === "muted");
+      speedEl.classList.toggle("is-probe-good", mode === "probe-good");
+    }
+  };
   const autopilotSuffix = Boolean(state.patrol?.armed && state.patrol?.auto_switch) ? " · 自动托管中" : "";
   if (viewMode === "history") {
     const winTitle = {"24h": "24小时", "7d": "7天", "30d": "30天", "peak": "晚高峰"}[historyWindow] || "7天";
@@ -1131,6 +1153,7 @@ function updateChampion() {
       setTelemetryItem(2, "可用率", "—", "muted");
       setTelemetryItem(3, "样本", "—", "muted");
       setReadyPill("● 归档等待中", "idle");
+      setSpeedReadoutStyle("下载速度", "muted");
       setAnimatedChampionNumbers(null, null, "—", "—");
       return;
     }
@@ -1138,7 +1161,7 @@ function updateChampion() {
     $("best-name").textContent = hero.name;
     const availPct = Math.round(hero.availability_rate * 100);
     const protoPart = hero.node_type ? ` · ${hero.node_type.toUpperCase()}` : "";
-    $("best-profile").textContent = `${hero.profile}${protoPart}${usingNow ? " · 使用中" : ""}`;
+    $("best-profile").textContent = `${compactProfileLabel(hero.uid, hero.profile)}${protoPart}${usingNow ? " · 使用中" : ""}`;
     const hasLat = hero.success_count > 0;
     setTelemetryItem(1, "典型延迟", hasLat ? `${hero.weighted_median_latency_ms.toFixed(0)} ms` : "—", hasLat ? latencyTone(hero.weighted_median_latency_ms) : "muted");
     const availTone = hero.availability_rate >= 0.85 ? "good" : (hero.availability_rate >= 0.5 ? "warn" : "bad");
@@ -1153,6 +1176,7 @@ function updateChampion() {
       else setReadyPill(`● 样本累积 (${hero.success_count}/3)`, "warn");
     }
     const speedMib = hero.success_count > 0 ? hero.weighted_median_speed_bps / 1048576 : null;
+    setSpeedReadoutStyle("下载速度", speedMib != null ? "normal" : "muted");
     setAnimatedChampionNumbers(hero.long_term_score, speedMib, hero.long_term_score.toFixed(1), speedMib != null ? `${speedMib.toFixed(2)} MiB/s` : "—");
     return;
   }
@@ -1169,15 +1193,17 @@ function updateChampion() {
     setReadyPill(state.running ? "● 测速运行中" : "● 待命就绪", state.running ? "active" : "idle");
     updateSparkline(null);
     lastChampSig = "";
+    setSpeedReadoutStyle("下载速度", "muted");
     setAnimatedChampionNumbers(null, null, "—", "—");
     return;
   }
   const usingNow = isActiveUsingRow(hero);
+  const shortHeroProfile = compactProfileLabel(hero.uid, hero.profile);
   $("best-name").textContent = hero.name;
   if (hero.score != null && hero.speed != null) {
     const speedMib = hero.speed / 1048576;
     const lossPct = hero.successes != null ? Math.round((6 - hero.successes) * 100 / 6) : null;
-    $("best-profile").textContent = `${hero.profile}${hero.node_type ? ` · ${hero.node_type.toUpperCase()}` : ""}${usingNow ? " · 使用中" : ""}`;
+    $("best-profile").textContent = `${shortHeroProfile}${hero.node_type ? ` · ${hero.node_type.toUpperCase()}` : ""}${usingNow ? " · 使用中" : ""}`;
     setTelemetryItem(1, "延迟", hero.latency == null ? "—" : `${hero.latency.toFixed(0)} ms`, latencyTone(hero.latency));
     setTelemetryItem(2, "抖动", hero.jitter == null ? "—" : `${hero.jitter.toFixed(0)} ms`, jitterTone(hero.jitter));
     setTelemetryItem(3, "丢包", lossPct == null ? "—" : `${lossPct}%`, lossTone(lossPct));
@@ -1198,17 +1224,20 @@ function updateChampion() {
       if (lastChampSig) triggerChampionPulse();
       lastChampSig = sig;
     }
+    setSpeedReadoutStyle("下载速度", "normal");
     setAnimatedChampionNumbers(hero.score, speedMib, hero.score.toFixed(1), `${speedMib.toFixed(2)} MiB/s`);
   } else if (hero.live) {
     const live = hero.live;
     if (live.phase === "head") {
-      $("best-profile").textContent = `${hero.profile}${usingNow ? " · 使用中" : ""} · 正在探测延迟…`;
+      $("best-profile").textContent = `${shortHeroProfile}${usingNow ? " · 使用中" : ""} · 正在探测延迟…`;
+      setSpeedReadoutStyle("延迟探测", "normal");
       setAnimatedChampionNumbers(null, null, "探测", "…");
       updateSparkline(null);
     } else {
       const pct = live.expected_bytes > 0 ? Math.min(99, Math.max(0, Math.round(live.received_bytes / live.expected_bytes * 100))) : 0;
       const mib = live.bps / 1048576;
-      $("best-profile").textContent = `${hero.profile}${usingNow ? " · 使用中" : ""} · 实时下载 ${formatBytes(live.received_bytes)} / ${formatBytes(live.expected_bytes)}`;
+      $("best-profile").textContent = `${shortHeroProfile}${usingNow ? " · 使用中" : ""} · 实时下载 ${formatBytes(live.received_bytes)} / ${formatBytes(live.expected_bytes)}`;
+      setSpeedReadoutStyle("实时下载", "normal");
       setAnimatedChampionNumbers(null, null, pct > 0 ? `${pct}%` : "测速", live.bps > 0 ? `${mib.toFixed(2)} MiB/s` : "…");
       updateSparkline(live.samples || [], true);
     }
@@ -1217,15 +1246,19 @@ function updateChampion() {
     setTelemetryItem(3, "丢包", "测算中", "muted");
     setReadyPill("● 实时吞吐探测", "active");
   } else if (hero.probe_alive === true && hero.probe_latency != null) {
-    $("best-profile").textContent = `${hero.profile}${hero.node_type ? ` · ${hero.node_type.toUpperCase()}` : ""}${usingNow ? " · 使用中" : ""} · 0流量探活`;
-    setTelemetryItem(1, "延迟", `${hero.probe_latency.toFixed(0)} ms`, latencyTone(hero.probe_latency));
-    setTelemetryItem(2, "抖动", hero.probe_jitter == null ? "—" : `${hero.probe_jitter.toFixed(0)} ms`, jitterTone(hero.probe_jitter));
-    setTelemetryItem(3, "状态", "0流量存活", "good");
+    const lossPct = hero.probe_attempts > 0 && hero.probe_successes != null
+      ? Math.round((hero.probe_attempts - hero.probe_successes) * 100 / hero.probe_attempts)
+      : 0;
+    $("best-profile").textContent = `${shortHeroProfile}${hero.node_type ? ` · ${hero.node_type.toUpperCase()}` : ""}${usingNow ? " · 使用中" : ""} · 0流量探活`;
+    setTelemetryItem(1, "抖动", hero.probe_jitter == null ? "—" : `${hero.probe_jitter.toFixed(0)} ms`, jitterTone(hero.probe_jitter));
+    setTelemetryItem(2, "丢包", `${lossPct}%`, lossTone(lossPct));
+    setTelemetryItem(3, "吞吐", "待测速", "muted");
     setReadyPill(state.running ? "● 秒测延迟中" : (usingNow ? "● 当前使用中" : "● 探活存活"), state.running ? "active" : "ok");
     updateSparkline(null);
-    setAnimatedChampionNumbers(null, null, "存活", "—");
+    setSpeedReadoutStyle("0流量探活延迟", hero.probe_latency <= 80 ? "probe-good" : "normal");
+    setAnimatedChampionNumbers(null, null, "存活", `${hero.probe_latency.toFixed(1)} ms`);
   } else {
-    $("best-profile").textContent = `${hero.profile}${usingNow ? " · 使用中" : ""} · 状态：${hero.state}`;
+    $("best-profile").textContent = `${shortHeroProfile}${hero.node_type ? ` · ${hero.node_type.toUpperCase()}` : ""}${usingNow ? " · 使用中" : ""} · ${hero.state}`;
     setTelemetryItem(1, "延迟", "—", "muted");
     setTelemetryItem(2, "抖动", "—", "muted");
     setTelemetryItem(3, "丢包", "—", "muted");
@@ -1233,6 +1266,7 @@ function updateChampion() {
     else if (usingNow) setReadyPill("● 当前使用中", "ok");
     else setReadyPill("● 待命就绪", "idle");
     updateSparkline(null);
+    setSpeedReadoutStyle("下载速度", "muted");
     setAnimatedChampionNumbers(null, null, "待测", "—");
   }
 }

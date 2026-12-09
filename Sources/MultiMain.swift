@@ -1700,6 +1700,7 @@ final class MultiClearFrostedSurface: NSView {
     var cornerRadius: CGFloat { didSet { needsDisplay = true } }
     var isCapsule: Bool { didSet { needsDisplay = true } }
     var isInteractive: Bool = false { didSet { window?.invalidateCursorRects(for: self); needsDisplay = true } }
+    var onAccessibilityPress: (() -> Void)?
     private var isHovered: Bool = false { didSet { if oldValue != isHovered { needsDisplay = true } } }
     private var trackingAreaRef: NSTrackingArea?
     var dockState: MultiDockVisualState = .idle { didSet { if oldValue != dockState { needsDisplay = true } } }
@@ -1719,7 +1720,7 @@ final class MultiClearFrostedSurface: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let existing = trackingAreaRef { removeTrackingArea(existing) }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                   owner: self, userInfo: nil)
         addTrackingArea(area)
         trackingAreaRef = area
@@ -1735,6 +1736,13 @@ final class MultiClearFrostedSurface: NSView {
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
         isHovered = false
+    }
+    override func accessibilityPerformPress() -> Bool {
+        if isInteractive, let onAccessibilityPress {
+            onAccessibilityPress()
+            return true
+        }
+        return super.accessibilityPerformPress()
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -2537,6 +2545,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let champNodeLabel = NSTextField(labelWithString: "等待测速或选择节点")
     private let champSubLabel = NSTextField(labelWithString: "请选择订阅并运行多订阅基准测速")
     private let champSpeedLabel = NSTextField(labelWithString: "—")
+    private let champSpeedUnitLabel = NSTextField(labelWithString: "MiB/s")
     private let champMetaLabel = NSTextField(labelWithString: "延迟 —  ·  抖动 —  ·  丢包 —")
     private let champReadyLabel = NSTextField(labelWithString: "● 待命就绪")
     private let champSparkline = MultiSparklineView()
@@ -3043,14 +3052,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         // widths, rather than leaving a clipped character beside the controls.
         let narrow = (window.contentView?.bounds.width ?? 1240) < 1180
         scheduleStatus.isHidden = narrow
-        patrolStatusLabel.isHidden = narrow
+        patrolStatusLabel.isHidden = false
+        updatePatrolStatusText()
         scheduleButton.toolTip = scheduleStatus.toolTip ?? scheduleStatus.stringValue
-        let patrolHelp = buildPatrolToolTip()
-        patrolButton.toolTip = patrolHelp
-        patrolQuotaPopup.toolTip = patrolHelp
-        patrolAutoSwitch.toolTip = patrolHelp
-        patrolInfoButton.toolTip = patrolHelp
-        patrolStatusLabel.toolTip = patrolHelp
     }
     func applicationWillTerminate(_ notification: Notification) { closeApp() }
     private func closeApp() {
@@ -3397,8 +3401,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         champTelemetryStrip.heightAnchor.constraint(equalToConstant: 42).isActive = true
 
         champSpeedLabel.font = .monospacedDigitSystemFont(ofSize: 25, weight: .semibold)
-        champSpeedLabel.textColor = MultiPalette.accent
-        let champSpeedUnit = label("MiB/s", size: 11.5, weight: .medium, color: MultiPalette.muted)
+        champSpeedLabel.textColor = MultiPalette.faint
+        champSpeedUnitLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        champSpeedUnitLabel.textColor = MultiPalette.muted
         champMetaLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         champMetaLabel.textColor = MultiPalette.muted
         champMetaLabel.isHidden = true
@@ -3422,7 +3427,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         ])
 
         let champBottomRow = row([
-            champSpeedLabel, champSpeedUnit, spacer(),
+            champSpeedLabel, champSpeedUnitLabel, spacer(),
             champSparkline, champReadyPill
         ], spacing: 8)
         let vSpacer = NSView()
@@ -3611,7 +3616,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         patrolQuotaPopup.selectItem(at: 1)
         styleBorderlessPopup(patrolQuotaPopup, font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold))
         patrolQuotaPopup.target = self; patrolQuotaPopup.action = #selector(patrolQuotaChanged(_:))
-        patrolQuotaPopup.widthAnchor.constraint(equalToConstant: 84).isActive = true
+        patrolQuotaPopup.widthAnchor.constraint(equalToConstant: 92).isActive = true
 
         patrolAutoSwitch.state = .off
         patrolAutoSwitch.target = self; patrolAutoSwitch.action = #selector(patrolAutoSwitchChanged(_:))
@@ -3652,6 +3657,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         healthStatusPill.setAccessibilityRole(.button)
         healthStatusPill.setAccessibilityLabel("立即探测当前活跃节点延迟")
         healthStatusPill.toolTip = "点击立即探测当前活跃节点延迟"
+        healthStatusPill.onAccessibilityPress = { [weak self] in self?.manualHealthProbePressed(nil) }
         let healthClick = NSClickGestureRecognizer(target: self, action: #selector(manualHealthProbePressed(_:)))
         healthStatusPill.addGestureRecognizer(healthClick)
         healthStatusPill.heightAnchor.constraint(equalToConstant: 28).isActive = true
@@ -3781,10 +3787,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             historyCountPill.heightAnchor.constraint(equalToConstant: 22)
         ])
 
-        historySearch.placeholderString = "搜索历史节点或订阅…"
+        historySearch.placeholderString = "搜索节点或订阅"
         historySearch.controlSize = .small
         historySearch.font = .systemFont(ofSize: 11.5)
-        historySearch.widthAnchor.constraint(equalToConstant: 128).isActive = true
+        historySearch.widthAnchor.constraint(equalToConstant: 146).isActive = true
 
         let historyToolbar = row([
             label("长效优选榜", size: 13, weight: .semibold),
@@ -3793,6 +3799,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             historyWin7dButton,
             historyWin30dButton,
             historyWinPeakButton,
+            makeCapsuleDivider(),
             historySelectAllButton,
             historyClearSelectionButton,
             spacer(),
@@ -3844,7 +3851,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         if #available(macOS 11.0, *) { resultTable.style = .plain }
         resultTable.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         addColumn(resultTable, "check", "测速", 36, minWidth: 32, maxWidth: 42, align: .center)
-        addColumn(resultTable, "rank", "#", 34, minWidth: 30, maxWidth: 44, align: .center)
+        addColumn(resultTable, "rank", "#", 42, minWidth: 36, maxWidth: 50, align: .center)
         addColumn(resultTable, "profile", "订阅", 116, minWidth: 84)
         addColumn(resultTable, "node", "节点名称", 210, minWidth: 140)
         addColumn(resultTable, "type", "协议", 76, minWidth: 66, maxWidth: 92, align: .center)
@@ -4156,17 +4163,24 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private func updatePatrolStatusText() {
         let quotaMiB = currentPatrolQuotaBytes / 1_048_576
         let usedMiB = Int(ceil(Double(cachedPatrolBytesToday) / 1_048_576.0))
+        let narrow = (window?.contentView?.bounds.width ?? 1240) < 1180
         if patrolSchedule.isArmed, let nextFire = patrolSchedule.nextFire {
             let remaining = max(0, Int(ceil(nextFire.timeIntervalSince(TestSchedule.monotonicNow()))))
             let mins = remaining / 60
             let secs = remaining % 60
-            patrolStatusLabel.stringValue = String(format: "巡检 %02d:%02d · 今日 %d/%d MiB", mins, secs, usedMiB, quotaMiB)
+            patrolStatusLabel.stringValue = narrow
+                ? String(format: "%02d:%02d · %d/%dM", mins, secs, usedMiB, quotaMiB)
+                : String(format: "巡检 %02d:%02d · 今日 %d/%d MiB", mins, secs, usedMiB, quotaMiB)
             patrolStatusLabel.textColor = MultiPalette.accent
         } else if patrolSchedule.isArmed {
-            patrolStatusLabel.stringValue = "巡检已启用 · 今日 \(usedMiB)/\(quotaMiB) MiB"
+            patrolStatusLabel.stringValue = narrow
+                ? "\(usedMiB)/\(quotaMiB) MiB"
+                : "巡检已启用 · 今日 \(usedMiB)/\(quotaMiB) MiB"
             patrolStatusLabel.textColor = MultiPalette.accent
         } else {
-            let suffix = patrolLastSummaryText.isEmpty ? "今日 \(usedMiB)/\(quotaMiB) MiB" : patrolLastSummaryText
+            let suffix = narrow
+                ? "\(usedMiB)/\(quotaMiB) MiB"
+                : (patrolLastSummaryText.isEmpty ? "今日 \(usedMiB)/\(quotaMiB) MiB" : patrolLastSummaryText)
             patrolStatusLabel.stringValue = suffix
             patrolStatusLabel.textColor = MultiPalette.muted
         }
@@ -4730,7 +4744,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             champScoreLabel.stringValue = "—"
             champNodeLabel.stringValue = selected.isEmpty ? "请先勾选订阅源" : "等待测速或选择节点"
             champSubLabel.stringValue = selected.isEmpty ? "支持多订阅并发基准测速与安全切换" : "已载入 \(rows.count) 个节点 · 点击右上角开始测速"
+            champSubLabel.toolTip = nil
             champSpeedLabel.stringValue = "—"
+            champSpeedLabel.textColor = MultiPalette.faint
+            champSpeedUnitLabel.stringValue = "MiB/s"
             champMetaLabel.stringValue = "延迟 —  ·  抖动 —  ·  丢包 —"
             champTelemetryStrip.items = [
                 .init(title: "延迟", value: "—", valueColor: MultiPalette.faint),
@@ -4753,7 +4770,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let isCurrentProfile = registry.first(where: { $0.id == item.identity.profile })?.isCurrent ?? false
         let isActiveClashRoute = (activeClashNodeIdentity() == item.identity)
         let activeTag = isActiveClashRoute ? "  ·  使用中" : ""
+        let shortSub = compactProfileName(forProfileID: item.identity.profile, fallbackName: item.profileName)
         champNodeLabel.stringValue = item.nodeName
+        champSubLabel.toolTip = item.profileName
         champQuickSwitchButton.isHidden = false; champRetestButton.isHidden = false
         if isActiveClashRoute {
             champQuickSwitchButton.title = "已在使用"
@@ -4778,7 +4797,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let scoreText = item.eligibleScore.map { String(format: "%.1f", $0) } ?? (m.score.map { String(format: "%.1f", $0) } ?? "—")
             champScoreLabel.stringValue = scoreText
             champSpeedLabel.stringValue = String(format: "%.2f", newSpeed)
-            champSubLabel.stringValue = "订阅源：\(item.profileName)  ·  \(m.nodeType.uppercased())\(activeTag)"
+            champSpeedLabel.textColor = MultiPalette.accent
+            champSpeedUnitLabel.stringValue = "MiB/s"
+            champSubLabel.stringValue = "订阅源：\(shortSub)  ·  \(m.nodeType.uppercased())\(activeTag)"
             let failures = m.headAttempts > 0 ? 100.0 * Double(m.headAttempts - m.headSuccesses) / Double(m.headAttempts) : 100
             champMetaLabel.stringValue = String(format: "延迟 %.1f ms  ·  抖动 %.1f ms  ·  丢包 %.1f%%",
                                                 m.latencyMilliseconds, m.jitterMilliseconds, failures)
@@ -4804,14 +4825,18 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if live.phase == .head {
                 champScoreLabel.stringValue = "探测"
                 champSpeedLabel.stringValue = "…"
-                champSubLabel.stringValue = "订阅源：\(item.profileName)  ·  正在探测延迟…"
+                champSpeedLabel.textColor = MultiPalette.accent
+                champSpeedUnitLabel.stringValue = "探测延迟中"
+                champSubLabel.stringValue = "订阅源：\(shortSub)  ·  正在探测延迟…"
                 champSparkline.isHidden = true
             } else {
                 let pct = live.expectedBytes > 0 ? min(99, max(0, Int(round(Double(live.receivedBytes) / Double(live.expectedBytes) * 100)))) : 0
                 let liveMiB = live.bytesPerSecond / 1_048_576
                 champScoreLabel.stringValue = pct > 0 ? "\(pct)%" : "测速"
                 champSpeedLabel.stringValue = live.bytesPerSecond > 0 ? String(format: "%.2f", liveMiB) : "…"
-                champSubLabel.stringValue = "订阅源：\(item.profileName)  ·  实时下载 \(multiFormatBytes(live.receivedBytes)) / \(multiFormatBytes(live.expectedBytes))"
+                champSpeedLabel.textColor = MultiPalette.accent
+                champSpeedUnitLabel.stringValue = "MiB/s"
+                champSubLabel.stringValue = "订阅源：\(shortSub)  ·  实时下载 \(multiFormatBytes(live.receivedBytes)) / \(multiFormatBytes(live.expectedBytes))"
                 let samples = liveSpeedSamples[item.identity] ?? []
                 if samples.count >= 2 {
                     let peak = max(1.0, samples.max() ?? 1.0)
@@ -4832,23 +4857,34 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             champSparkline.isHidden = true
             targetChampScore = 0; targetChampSpeed = 0
             champScoreLabel.stringValue = "存活"
-            let pType = item.probeNodeType.map { "  ·  \($0.uppercased())" } ?? ""
-            champSubLabel.stringValue = "订阅源：\(item.profileName)\(pType)\(activeTag)"
-            champSpeedLabel.stringValue = "—"
+            let rawType = item.probeNodeType ?? item.initialNodeType
+            let pType = rawType.map { "  ·  \($0.uppercased())" } ?? ""
+            champSubLabel.stringValue = "订阅源：\(shortSub)\(pType)\(activeTag)"
+            let latColor: NSColor = pLat <= 80 ? MultiPalette.success : (pLat >= 260 ? MultiPalette.warning : MultiPalette.accent)
+            champSpeedLabel.stringValue = String(format: "%.1f", pLat)
+            champSpeedLabel.textColor = latColor
+            champSpeedUnitLabel.stringValue = "ms · 0流量探活"
             let pJit = item.probeJitterMs ?? 0
-            champMetaLabel.stringValue = String(format: "0流量探活 %.1f ms  ·  抖动 %.1f ms  ·  待测吞吐", pLat, pJit)
-            let latColor: NSColor = pLat <= 80 ? MultiPalette.success : (pLat >= 260 ? MultiPalette.warning : MultiPalette.text)
+            let pLossPct: Double = {
+                guard let att = item.probeHeadAttempts, att > 0, let suc = item.probeHeadSuccesses else { return 0 }
+                return 100.0 * Double(max(0, att - suc)) / Double(att)
+            }()
+            let pLossColor: NSColor = pLossPct > 20 ? MultiPalette.danger : (pLossPct > 0 ? MultiPalette.warning : MultiPalette.success)
+            champMetaLabel.stringValue = String(format: "0流量探活 %.1f ms  ·  抖动 %.1f ms  ·  丢包 %.0f%%", pLat, pJit, pLossPct)
             champTelemetryStrip.items = [
-                .init(title: "延迟", value: String(format: "%.1f ms", pLat), valueColor: latColor),
                 .init(title: "抖动", value: String(format: "%.1f ms", pJit), valueColor: MultiPalette.text),
-                .init(title: "状态", value: "0流量存活", valueColor: MultiPalette.success)
+                .init(title: "丢包", value: String(format: "%.0f%%", pLossPct), valueColor: pLossColor),
+                .init(title: "吞吐", value: "待测速", valueColor: MultiPalette.muted)
             ]
         } else {
             champSparkline.isHidden = true
             targetChampScore = 0; targetChampSpeed = 0
             champScoreLabel.stringValue = "待测"
-            champSubLabel.stringValue = "订阅源：\(item.profileName)  ·  状态：\(item.state)\(activeTag)"
+            let initType = item.initialNodeType.map { "  ·  \($0.uppercased())" } ?? ""
+            champSubLabel.stringValue = "订阅源：\(shortSub)\(initType)  ·  \(item.state)\(activeTag)"
             champSpeedLabel.stringValue = "—"
+            champSpeedLabel.textColor = MultiPalette.faint
+            champSpeedUnitLabel.stringValue = "MiB/s"
             champMetaLabel.stringValue = "延迟 —  ·  抖动 —  ·  丢包 —"
             champTelemetryStrip.items = [
                 .init(title: "延迟", value: "—", valueColor: MultiPalette.faint),
@@ -4890,7 +4926,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             progressView.toolTip = "0 流量秒扫 \(probeDoneCount) / \(probeTotalCount) · 存活 \(probeAliveCount)"
             progressTextLabel.stringValue = "秒扫 \(probeDoneCount)/\(probeTotalCount) · 活 \(probeAliveCount)"
             progressTextLabel.isHidden = false
-            startButton.title = funnelStage == -1 ? "秒扫 · \(pct)%" : "测速 · \(pct)%"
+            startButton.title = (probingActive || funnelStage == -1) ? "秒扫 \(pct)%" : "测速 \(pct)%"
             bottomDockSurface.dockVisualState = .racing(progress: frac)
             updateFunnelStepperBadge()
         } else {
@@ -4926,7 +4962,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 progressTextLabel.stringValue = "\(doneJobs)/\(runIdentities.count) · \(pct)%"
                 progressTextLabel.isHidden = false
                 let stageTag = funnelStage == 1 ? "初筛" : (funnelStage == 2 ? "决选" : "测速")
-                startButton.title = "\(stageTag) · \(pct)%"
+                startButton.title = "\(stageTag) \(pct)%"
                 bottomDockSurface.dockVisualState = .racing(progress: frac)
             } else {
                 progressTextLabel.isHidden = true
@@ -7718,7 +7754,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 return cell
             }
         }
-        let field = NSTextField(labelWithString: text)
+        let fieldText = (id == "profile")
+            ? compactProfileName(forProfileID: item.identity.profile, fallbackName: text)
+            : text
+        let field = NSTextField(labelWithString: fieldText)
         let align: NSTextAlignment = ["rank", "type"].contains(id) ? .center : ["speed", "latency", "failure", "jitter", "score"].contains(id) ? .right : .left
         if id == "node" {
             field.font = .systemFont(ofSize: 12.5, weight: .medium)
@@ -7726,6 +7765,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         } else if id == "profile" {
             field.font = .systemFont(ofSize: 12, weight: .regular)
             field.textColor = MultiPalette.muted
+            field.toolTip = text
         } else if id == "speed" {
             field.font = .monospacedDigitSystemFont(ofSize: 12, weight: text == "—" ? .regular : .semibold)
             field.textColor = text == "—" ? MultiPalette.faint : MultiPalette.text
@@ -7746,6 +7786,24 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             return "\(current.name) [\(current.uid)]"
         }
         return "\(summary.profileName) [\(summary.profileUID)]"
+    }
+
+    private func compactProfileName(forProfileID id: Data, fallbackName: String? = nil, fallbackUID: String? = nil) -> String {
+        var nameCounts: [String: Int] = [:]
+        for opt in registry { nameCounts[opt.name, default: 0] += 1 }
+        if let current = registry.first(where: { $0.id == id }) {
+            if (nameCounts[current.name] ?? 0) > 1 {
+                return "\(current.name) · \(String(current.uid.prefix(4)))"
+            }
+            return current.name
+        }
+        if let fallback = fallbackName, !fallback.isEmpty {
+            if let uid = fallbackUID, !uid.isEmpty, (nameCounts[fallback] ?? 0) >= 1 {
+                return "\(fallback) · \(String(uid.prefix(4)))"
+            }
+            return fallback
+        }
+        return fallbackUID ?? String(decoding: id, as: UTF8.self)
     }
 
     private func canResolveRegistryOption(for summary: TelemetryNodeSummary) -> Bool {
@@ -7928,7 +7986,10 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             champScoreLabel.stringValue = "—"
             champNodeLabel.stringValue = "暂无长效历史数据"
             champSubLabel.stringValue = "运行测速或智能巡检后自动积累"
+            champSubLabel.toolTip = nil
             champSpeedLabel.stringValue = "—"
+            champSpeedLabel.textColor = MultiPalette.faint
+            champSpeedUnitLabel.stringValue = "MiB/s"
             champMetaLabel.stringValue = "典型延迟 —  ·  可用率 —  ·  样本 —"
             champTelemetryStrip.items = [
                 .init(title: "典型延迟", value: "—", valueColor: MultiPalette.faint),
@@ -7959,8 +8020,12 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         champScoreLabel.stringValue = String(format: "%.1f", hero.longTermScore)
         champNodeLabel.stringValue = hero.nodeName
         let availPct = Int(round(hero.availabilityRate * 100))
-        champSubLabel.stringValue = "订阅：\(displayProfileName(for: hero))\(activeTag)"
+        let shortHeroSub = compactProfileName(forProfileID: hero.identity.profile, fallbackName: hero.profileName, fallbackUID: hero.profileUID)
+        champSubLabel.stringValue = "订阅：\(shortHeroSub)\(activeTag)"
+        champSubLabel.toolTip = displayProfileName(for: hero)
         champSpeedLabel.stringValue = hero.successCount > 0 ? String(format: "%.2f", hero.weightedMedianSpeedBytesPerSecond / 1_048_576) : "—"
+        champSpeedLabel.textColor = hero.successCount > 0 ? MultiPalette.accent : MultiPalette.faint
+        champSpeedUnitLabel.stringValue = "MiB/s"
         let latText = hero.successCount > 0 ? String(format: "%.0f ms", hero.weightedMedianLatencyMs) : "—"
         champMetaLabel.stringValue = "典型延迟 \(latText)  ·  基础 \(String(format: "%.1f", hero.baseScore))  ·  健康扣分 -\(String(format: "%.1f", hero.healthPenalty))"
         let availColor: NSColor = hero.availabilityRate < 0.5 ? MultiPalette.danger : (hero.availabilityRate < 0.85 ? MultiPalette.warning : MultiPalette.success)
@@ -8054,7 +8119,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             color = isTopRank ? MultiPalette.accent : MultiPalette.muted
             if isTopRank { font = .monospacedDigitSystemFont(ofSize: 12, weight: .bold) }
         case "profile":
-            text = displayProfileName(for: summary)
+            text = compactProfileName(forProfileID: summary.identity.profile, fallbackName: summary.profileName, fallbackUID: summary.profileUID)
             align = .left
             color = MultiPalette.muted
             font = .systemFont(ofSize: 12, weight: .regular)
@@ -8096,7 +8161,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let field = NSTextField(labelWithString: text)
         field.font = font
         field.textColor = color
-        if columnId == "node", summary.healthPenalty > 0 {
+        if columnId == "profile" {
+            field.toolTip = displayProfileName(for: summary)
+        } else if columnId == "node", summary.healthPenalty > 0 {
             field.toolTip = String(format: "活跃健康异常：连续异常扣分 -%.1f", summary.healthPenalty)
         } else if columnId == "jitter" {
             let agoMin = max(0, Int((Date().timeIntervalSince1970 - summary.lastTestedAt) / 60))
