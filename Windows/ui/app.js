@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 let state = {profiles: [], rows: [], groups: [], running: false, status: "准备就绪"};
 let active = null, busy = false, sortColumn = "score", sortAscending = false, groupToRestore = null, lastSelectedGroup = "";
-let viewMode = "live", historyWindow = "7d", historySelectedOnly = false, historySortColumn = "rank", historySortAscending = false;
+let viewMode = "live", historyWindow = "7d", historySelectedOnly = false, historySortColumn = null, historySortAscending = false;
 let activeRegionFilter = "all", historyRegionFilter = "all", lastRegionChipSig = "";
 const REGION_ORDER = ["HK", "JP", "SG", "US", "TW", "KR", "EU"];
 const REGION_CHIP_LABELS = {
@@ -901,7 +901,7 @@ function renderHistoryRows() {
     const rk = key(s);
     historyRowMap.set(rk, tr);
     const isCurrent = isActiveUsingRow(s);
-    const isTopRank = idx === 0 && historySortColumn === "rank" && s.long_term_score > 0;
+    const isTopRank = idx === 0 && historySortColumn == null && s.long_term_score > 0;
     const isChecked = historySelectedKeys.has(rk);
     tr.classList.toggle("active", historyActiveKey === rk);
     tr.classList.toggle("hist-checked", isChecked);
@@ -1691,6 +1691,7 @@ function openPatrolPopover() {
   const btn = $("patrol-info");
   if (!pop || !btn) return;
   closeRowMenu();
+  closeShortcutsPopover();
   renderPatrolPopoverContent();
   pop.hidden = false;
   btn.setAttribute("aria-expanded", "true");
@@ -2033,7 +2034,7 @@ for (const button of document.querySelectorAll("button[data-hsort]")) {
       if (historySortAscending === defaultAsc) {
         historySortAscending = !defaultAsc;
       } else {
-        historySortColumn = "rank";
+        historySortColumn = null;
         historySortAscending = false;
       }
     } else {
@@ -2041,8 +2042,13 @@ for (const button of document.querySelectorAll("button[data-hsort]")) {
       historySortAscending = defaultAsc;
     }
     for (const other of document.querySelectorAll("button[data-hsort]")) other.parentElement.removeAttribute("aria-sort");
-    const activeBtn = document.querySelector(`button[data-hsort="${historySortColumn}"]`);
-    if (activeBtn) activeBtn.parentElement.setAttribute("aria-sort", historySortAscending ? "ascending" : "descending");
+    if (historySortColumn) {
+      const activeBtn = document.querySelector(`button[data-hsort="${historySortColumn}"]`);
+      if (activeBtn) activeBtn.parentElement.setAttribute("aria-sort", historySortAscending ? "ascending" : "descending");
+    } else {
+      const defaultBtn = document.querySelector('button[data-hsort="long_term_score"]');
+      if (defaultBtn) defaultBtn.parentElement.setAttribute("aria-sort", "descending");
+    }
     renderHistoryRows();
   };
 }
@@ -2625,7 +2631,11 @@ function openRowMenu(row, x, y, trigger = null) {
     $("menu-filter-profile").disabled = !row.profile;
   }
   if ($("menu-filter-region")) {
-    const reg = row.region && row.region !== "OTHER" ? row.region : null;
+    const scopeItems = isHist
+      ? (historySelectedOnly ? historySummaries.filter(s => new Set(state.profiles.filter(p => p.selected).map(p => p.uid)).has(s.uid)) : historySummaries)
+      : state.rows.filter(r => new Set(state.profiles.filter(p => p.selected).map(p => p.uid)).has(r.uid));
+    const distinctRegs = new Set(scopeItems.map(item => item.region).filter(r => r && r !== "OTHER"));
+    const reg = distinctRegs.size >= 2 && row.region && row.region !== "OTHER" ? row.region : null;
     const regName = reg ? ({HK:"香港",JP:"日本",SG:"新加坡",US:"美国",TW:"台湾",KR:"韩国",EU:"欧洲"}[reg] || reg) : "";
     $("menu-filter-region").hidden = !reg;
     $("menu-filter-region").textContent = reg ? ("仅筛选「" + regName + "」地区") : "仅筛选「同地区」";
@@ -2753,7 +2763,7 @@ function jumpToActiveNode() {
     notify("当前策略组未检测到活跃节点，请先刷新策略组");
     return;
   }
-  const activeKey = `${curProf.uid}\0${g.now}`;
+  const activeKey = key({uid: curProf.uid, name: g.now});
   if (viewMode === "history") {
     let target = visibleHistory().find(r => key(r) === activeKey);
     if (!target && historySummaries.some(r => key(r) === activeKey)) {
@@ -2778,6 +2788,7 @@ function jumpToActiveNode() {
     if ($("search")) $("search").value = "";
     activeRegionFilter = "all";
     setStatusFilter("all");
+    renderRegionStrip();
     target = visible().find(r => key(r) === activeKey);
   }
   if (!target) {
@@ -2911,6 +2922,7 @@ document.addEventListener("keydown", event => {
         if ($("search")) $("search").value = "";
         activeRegionFilter = "all";
         setStatusFilter("all");
+        renderRegionStrip();
         notify("已重置搜索、地区与状态筛选");
         return;
       }

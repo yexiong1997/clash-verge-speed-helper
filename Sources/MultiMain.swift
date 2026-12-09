@@ -4369,13 +4369,16 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         pop.contentSize = NSSize(width: 344, height: max(220, stack.fittingSize.height + 24))
         vc.view = root
         pop.contentViewController = vc
+        patrolInfoPopover?.close(); patrolInfoPopover = nil
         shortcutsPopover = pop
         let anchor: NSView = (sender as? NSView) ?? copyButton
-        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        if anchor.window != nil {
+            pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        }
     }
 
     @objc private func jumpToActiveClashNode(_ sender: Any?) {
-        guard !closed else { return }
+        guard !closed, !busy else { return }
         guard let activeId = activeClashNodeIdentity() else {
             status.stringValue = "当前策略组未检测到活跃节点，请先刷新策略组。"
             return
@@ -4528,6 +4531,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         vc.view = root
         pop.contentViewController = vc
         pop.contentSize = NSSize(width: 356, height: max(200, stack.fittingSize.height + 24))
+        shortcutsPopover?.close(); shortcutsPopover = nil
         patrolInfoPopover = pop
 #if !MULTI_UI_TEST
         if patrolInfoButton.window != nil {
@@ -4767,10 +4771,13 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         if isHist {
             let s = historySummaries[historyVisibleIndices[targetRow]]
+            let histScope = historySelectedOnly ? historySummaries.filter { selected.contains($0.identity.profile) } : historySummaries
+            let distinctHistRegions = Set(histScope.map { telemetryClassifyNodeRegion($0.nodeName) }.filter { $0 != .other })
             let region = telemetryClassifyNodeRegion(s.nodeName)
-            rowMenuFilterRegionItem.isHidden = (region == .other)
+            let canFilterReg = distinctHistRegions.count >= 2 && region != .other
+            rowMenuFilterRegionItem.isHidden = !canFilterReg
             rowMenuFilterRegionItem.title = "仅筛选「\(region.chipTitle)」地区"
-            rowMenuFilterRegionItem.isEnabled = !busy && region != .other
+            rowMenuFilterRegionItem.isEnabled = !busy && canFilterReg
             let targets = selectedHistoryTargets(preferredRow: targetRow)
             let batchCount = targets.count
             let resolvableTargets = targets.filter { canResolveRegistryOption(for: $0) }
@@ -4788,6 +4795,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             rowMenuCopySummaryItem.isEnabled = true
         } else {
             let row = rows[visibleRows[targetRow]]
+            let distinctLiveRegions = Set(rows.map(\.region).filter { $0 != .other })
+            let canFilterReg = distinctLiveRegions.count >= 2 && row.region != .other
             rowMenuRetestItem.title = "单独 20MiB 加压复测此节点"
             rowMenuCheckOnlyItem.title = "仅勾选此节点"
             rowMenuCopyNameItem.title = "复制节点名称"
@@ -4800,9 +4809,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let compactSub = compactProfileName(forProfileID: row.identity.profile, fallbackName: row.profileName)
             let shortProfile = compactSub.count > 18 ? String(compactSub.prefix(18)) + "…" : compactSub
             rowMenuFilterProfileItem.title = "仅筛选「\(shortProfile)」"
-            rowMenuFilterRegionItem.isHidden = (row.region == .other)
+            rowMenuFilterRegionItem.isHidden = !canFilterReg
             rowMenuFilterRegionItem.title = "仅筛选「\(row.region.chipTitle)」地区"
-            rowMenuFilterRegionItem.isEnabled = !busy && row.region != .other
+            rowMenuFilterRegionItem.isEnabled = !busy && canFilterReg
             rowMenuCopyNameItem.isEnabled = true
             rowMenuCopySummaryItem.isEnabled = true
         }
@@ -6274,7 +6283,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 } else if hadFailure && self.probeDoneCount == 0 {
                     self.status.stringValue = "⚡ 秒测延迟未完成：测速组件异常或不支持 -batch-v1。"
                 } else {
-                    let aliveLats = self.rows.compactMap { ($0.probeAlive == true) ? $0.probeLatencyMs : nil }.sorted()
+                    let aliveLats = self.rows.compactMap {
+                        (selectedTargets.contains($0.identity) && $0.probeAlive == true) ? $0.probeLatencyMs : nil
+                    }.sorted()
                     let latDetail: String
                     if let fastest = aliveLats.first {
                         let median = aliveLats[aliveLats.count / 2]

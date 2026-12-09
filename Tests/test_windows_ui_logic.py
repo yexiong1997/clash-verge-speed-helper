@@ -1247,6 +1247,8 @@ process.stdin.on('end', () => {
         self.assertIn("function liveHeroActionTarget(", app_js)
         self.assertIn("function soloOrRestoreProfile(", app_js)
         self.assertIn("function jumpToActiveNode(", app_js)
+        self.assertIn("key({uid: curProf.uid, name: g.now})", app_js)
+        self.assertIn("historySortColumn = null", app_js)
         self.assertIn("selectedProfileUids.has(r.uid)", app_js)
         self.assertIn('"0流量探活延迟"', app_js)
         rows = [

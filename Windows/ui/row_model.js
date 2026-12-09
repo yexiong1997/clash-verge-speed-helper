@@ -114,7 +114,7 @@ const RowModel = (() => {
     const selectedOnly = options.selectedOnly === true;
     const region = options.region && options.region !== "all" ? options.region : null;
     const tokens = searchTokens(options.query);
-    const column = historyColumns.has(options.sort) ? options.sort : "rank";
+    const column = options.sort && historyColumns.has(options.sort) ? options.sort : null;
     const ascending = options.ascending === true;
     const list = (summaries || []).map((item, index) => ({item, index})).filter(({item}) => {
       if (selectedOnly && !selectedProfiles.has(item.uid)) return false;
@@ -122,7 +122,7 @@ const RowModel = (() => {
       if (!matchesSearch(tokens, [item.name, item.profile, item.node_type, item.uid, item.region, REGION_LABELS[item.region]])) return false;
       return true;
     });
-    if (column === "rank" && !ascending) return list.map(x => x.item);
+    if (!column) return list.map(x => x.item);
     return list.sort((a, b) => {
       if (column === "rank") return ascending ? a.index - b.index : b.index - a.index;
       const val = item => {
