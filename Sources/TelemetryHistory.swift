@@ -1240,14 +1240,14 @@ public enum TelemetryNodeRegion: String, CaseIterable, Sendable {
 
     public var chipTitle: String {
         switch self {
-        case .hk: return "🇭🇰 香港"
-        case .jp: return "🇯🇵 日本"
-        case .sg: return "🇸🇬 新加坡"
-        case .us: return "🇺🇸 美国"
-        case .tw: return "🇹🇼 台湾"
-        case .kr: return "🇰🇷 韩国"
-        case .eu: return "🇪🇺 欧洲"
-        case .other: return "🌐 其他"
+        case .hk: return "香港"
+        case .jp: return "日本"
+        case .sg: return "新加坡"
+        case .us: return "美国"
+        case .tw: return "台湾"
+        case .kr: return "韩国"
+        case .eu: return "欧洲"
+        case .other: return "其他"
         }
     }
 }

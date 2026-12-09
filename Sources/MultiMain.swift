@@ -39,6 +39,15 @@ struct MultiProfileSnapshot {
     let data: Data
     let version: MultiFileVersion
     let names: [String]
+    let nodeTypes: [String: String]
+
+    init(option: ProfileOption, data: Data, version: MultiFileVersion, names: [String], nodeTypes: [String: String] = [:]) {
+        self.option = option
+        self.data = data
+        self.version = version
+        self.names = names
+        self.nodeTypes = nodeTypes
+    }
 }
 
 struct MultiPreparedBatch {
@@ -263,23 +272,31 @@ begin
   proxies = data['proxies']
   raise unless proxies.is_a?(Array) && proxies.length.between?(1, 2000)
   seen = {}
-  names = proxies.map do |proxy|
+  names = []
+  types = []
+  proxies.each do |proxy|
     raise unless proxy.is_a?(Hash) && proxy['name'].is_a?(String)
     name = proxy['name']
     raise unless name.valid_encoding? && name.bytesize.between?(1, 1024)
     raise if name.match?(/[[:cntrl:]]/) || seen.key?(name.b)
     seen[name.b] = true
-    name
+    names << name
+    raw_type = proxy['type']
+    clean_type = (raw_type.is_a?(String) && raw_type.valid_encoding? && raw_type.bytesize <= 32 && !raw_type.match?(/[[:cntrl:]]/)) ? raw_type.strip : ''
+    types << clean_type
   end
-  STDOUT.write(JSON.generate({'names' => names}))
+  STDOUT.write(JSON.generate({'names' => names, 'types' => types}))
 rescue Exception
   exit 1
 end
 """#
 
-private struct MultiNodeList: Decodable { let names: [String] }
+private struct MultiNodeList: Decodable {
+    let names: [String]
+    let types: [String]?
+}
 
-func multiInspectNodes(_ data: Data) throws -> [String] {
+func multiInspectNodesAndTypes(_ data: Data) throws -> ([String], [String: String]) {
     guard !data.isEmpty, data.count <= multiMaxProfileBytes else { throw MultiUIError.budget }
     let process = Process(), input = Pipe(), output = Pipe()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/ruby")
@@ -307,13 +324,22 @@ func multiInspectNodes(_ data: Data) throws -> [String] {
           let parsed = try? JSONDecoder().decode(MultiNodeList.self, from: collected),
           !parsed.names.isEmpty, parsed.names.count <= multiMaxNodes else { throw MultiUIError.invalidProfile }
     var seen = Set<Data>()
-    for name in parsed.names {
+    var typeMap: [String: String] = [:]
+    let rawTypes = parsed.types ?? []
+    for (idx, name) in parsed.names.enumerated() {
         guard !name.isEmpty, name.utf8.count <= multiMaxNameBytes,
               name.rangeOfCharacter(from: .controlCharacters) == nil,
               name.rangeOfCharacter(from: .newlines) == nil,
               seen.insert(Data(name.utf8)).inserted else { throw MultiUIError.invalidProfile }
+        if idx < rawTypes.count && !rawTypes[idx].isEmpty {
+            typeMap[name] = rawTypes[idx]
+        }
     }
-    return parsed.names
+    return (parsed.names, typeMap)
+}
+
+func multiInspectNodes(_ data: Data) throws -> [String] {
+    try multiInspectNodesAndTypes(data).0
 }
 
 // Called only on a background queue. A refresh is a registry snapshot, not an
@@ -335,7 +361,7 @@ func multiPrepare(root: URL, registry: [ProfileOption], selected: Set<Data>,
         let (data, version) = try multiReadSnapshot(root: root, option: option)
         uniqueBytes += data.count
         guard uniqueBytes <= multiMaxSnapshotBytes else { throw MultiUIError.budget }
-        let allNames = try multiInspectNodes(data)
+        let (allNames, allTypes) = try multiInspectNodesAndTypes(data)
         totalNodes += allNames.count
         guard totalNodes <= multiMaxNodes else { throw MultiUIError.budget }
         let names = allNames.filter { name in
@@ -351,7 +377,7 @@ func multiPrepare(root: URL, registry: [ProfileOption], selected: Set<Data>,
             guard data.count <= (multiMaxJobBytes - copiedBytes) / names.count else { throw MultiUIError.budget }
             copiedBytes += data.count * names.count
         }
-        snapshots.append(MultiProfileSnapshot(option: option, data: data, version: version, names: names))
+        snapshots.append(MultiProfileSnapshot(option: option, data: data, version: version, names: names, nodeTypes: allTypes))
     }
     guard count > 0, nodeSelection == nil || matched == nodeSelection!,
           try ProfileRegistry.options(root: root) == registry,
@@ -432,6 +458,10 @@ struct MultiRow {
     var probeHeadSuccesses: Int? = nil
     var probeAlive: Bool? = nil
     var probeNodeType: String? = nil
+    var initialNodeType: String? = nil
+    var effectiveNodeType: String? {
+        measurement?.nodeType ?? probeNodeType ?? initialNodeType
+    }
     var region: TelemetryNodeRegion {
         telemetryClassifyNodeRegion(nodeName)
     }
@@ -495,7 +525,8 @@ func multiPreviewRows(_ batch: MultiPreparedBatch) -> [MultiRow] {
         for name in profile.names {
             rows.append(MultiRow(identity: MultiIdentity(profile: profile.option.id, node: name),
                                  profileName: "\(profile.option.name) [\(profile.option.uid)]",
-                                 nodeName: name, index: rows.count, measurement: nil, state: "待测速"))
+                                 nodeName: name, index: rows.count, measurement: nil, state: "待测速",
+                                 initialNodeType: profile.nodeTypes[name]))
         }
     }
     return rows
@@ -676,8 +707,7 @@ func multiVisibleRows(_ rows: [MultiRow], query: String,
         let matchesQuery = term.isEmpty ||
             item.nodeName.localizedCaseInsensitiveContains(term) ||
             item.profileName.localizedCaseInsensitiveContains(term) ||
-            (item.measurement?.nodeType.localizedCaseInsensitiveContains(term) ?? false) ||
-            (item.probeNodeType?.localizedCaseInsensitiveContains(term) ?? false)
+            (item.effectiveNodeType?.localizedCaseInsensitiveContains(term) ?? false)
         guard matchesQuery else { return false }
         switch statusFilter {
         case .all:
@@ -753,8 +783,8 @@ func multiVisibleRows(_ rows: [MultiRow], query: String,
                 let ord = a.nodeName.localizedStandardCompare(b.nodeName)
                 cmp = ord == .orderedSame ? nil : (sortAscending ? (ord == .orderedAscending) : (ord == .orderedDescending))
             case "type":
-                let ta = a.measurement?.nodeType ?? a.probeNodeType
-                let tb = b.measurement?.nodeType ?? b.probeNodeType
+                let ta = a.effectiveNodeType
+                let tb = b.effectiveNodeType
                 switch (ta, tb) {
                 case let (x?, y?):
                     let ord = x.localizedCaseInsensitiveCompare(y)
@@ -1868,9 +1898,18 @@ final class MultiClearGlassButton: NSButton {
         super.mouseDown(with: event)
         isPressedVisual = false
     }
+    private func resolvedSymbolWidth() -> CGFloat {
+        guard let symbol = symbolName,
+              let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil),
+              let configured = image.withSymbolConfiguration(.init(pointSize: fontSize - 1, weight: .semibold)) else {
+            return symbolName == nil ? 0 : fontSize + 5
+        }
+        return max(fontSize + 4, ceil(configured.size.width) + 5)
+    }
+
     override var intrinsicContentSize: NSSize {
         let textW = ceil((title as NSString).size(withAttributes: [.font: labelFont]).width)
-        let iconW: CGFloat = symbolName == nil ? 0 : fontSize + 5
+        let iconW: CGFloat = symbolName == nil ? 0 : resolvedSymbolWidth()
         return NSSize(width: hPadding * 2 + (leadingDotColor == nil ? 0 : 12) + iconW + textW + 2,
                       height: pillHeight)
     }
@@ -1916,7 +1955,7 @@ final class MultiClearGlassButton: NSButton {
 
         let attr: [NSAttributedString.Key: Any] = [.font: labelFont, .foregroundColor: ink]
         let textSize = (title as NSString).size(withAttributes: attr)
-        let iconW: CGFloat = symbolName == nil ? 0 : fontSize + 4
+        let iconW: CGFloat = symbolName == nil ? 0 : resolvedSymbolWidth()
         let dotW: CGFloat = leadingDotColor == nil ? 0 : 11
         let textW = min(textSize.width, max(0, b.width - hPadding * 2 - iconW - dotW))
         var cursorX = max(hPadding, (b.width - dotW - iconW - textW) / 2)
@@ -1934,7 +1973,7 @@ final class MultiClearGlassButton: NSButton {
             tinted.unlockFocus()
             tinted.draw(in: NSRect(x: cursorX, y: (b.height - tinted.size.height) / 2 + yShift,
                                   width: tinted.size.width, height: tinted.size.height))
-            cursorX += iconW
+            cursorX += ceil(tinted.size.width) + 5
         }
         let paragraph = NSMutableParagraphStyle(); paragraph.lineBreakMode = .byTruncatingTail
         var textAttr = attr; textAttr[.paragraphStyle] = paragraph
@@ -2424,7 +2463,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let clearHistoryButton = MultiClearGlassButton(title: "清空记录", style: .clearDanger, height: 24, hPadding: 9, fontSize: 11)
     private var tableToolbarView: NSView?
     private var historyToolbarView: NSView?
-    private let probeButton = MultiClearGlassButton(title: "秒测延迟", symbol: "bolt.horizontal.fill", style: .clearSecondary, height: 22, hPadding: 9, fontSize: 11)
+    private let probeButton = MultiClearGlassButton(title: "秒测延迟", symbol: "bolt.fill", style: .clearSecondary, height: 22, hPadding: 10, fontSize: 11)
+    private let regionStripHintLabel = NSTextField(labelWithString: "")
     private let funnelStepperLabel = NSTextField(labelWithString: "")
     private var regionStripView: NSView?
     private var regionStripHeightConstraint: NSLayoutConstraint?
@@ -3779,7 +3819,13 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         funnelStepperLabel.isHidden = true
         funnelStepperLabel.setContentHuggingPriority(.required, for: .horizontal)
 
-        let regionStrip = row([regionChipsStack, spacer(), funnelStepperLabel, probeButton], spacing: 6)
+        regionStripHintLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        regionStripHintLabel.textColor = MultiPalette.muted
+        regionStripHintLabel.lineBreakMode = .byTruncatingTail
+        regionStripHintLabel.isHidden = true
+        regionStripHintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let regionStrip = row([regionChipsStack, regionStripHintLabel, spacer(), funnelStepperLabel, probeButton], spacing: 6)
         regionStrip.translatesAutoresizingMaskIntoConstraints = false
         regionStrip.setClippingResistancePriority(.defaultLow, for: .horizontal)
         regionStrip.isHidden = true
@@ -4078,7 +4124,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         pop.behavior = .transient
         pop.animates = !MultiPalette.reducesMotion
         let vc = NSViewController()
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 348, height: 224))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 356, height: 260))
         let quotaMiB = currentPatrolQuotaBytes / 1_048_576
         let usedMiB = Int(ceil(Double(cachedPatrolBytesToday) / 1_048_576.0))
         let intervalMin = Int(currentPatrolIntervalSeconds / 60)
@@ -4099,8 +4145,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let f = NSTextField(wrappingLabelWithString: line)
             f.font = .systemFont(ofSize: 11.5, weight: .regular)
             f.textColor = MultiPalette.text
-            f.maximumNumberOfLines = 3
-            f.preferredMaxLayoutWidth = 292
+            f.maximumNumberOfLines = 0
+            f.preferredMaxLayoutWidth = 328
             items.append(f)
         }
         let logTitle = label("最近托管动态", size: 11.5, weight: .semibold, color: MultiPalette.accent)
@@ -4117,8 +4163,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 let line = NSTextField(wrappingLabelWithString: "[\(ts)] \(ev.summary)")
                 line.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
                 line.textColor = ev.kind == "offline_guard" ? MultiPalette.warning : (ev.kind == "failover" ? MultiPalette.danger : MultiPalette.muted)
-                line.maximumNumberOfLines = 2
-                line.preferredMaxLayoutWidth = 292
+                line.maximumNumberOfLines = 0
+                line.preferredMaxLayoutWidth = 328
                 items.append(line)
             }
         }
@@ -4137,7 +4183,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         root.layoutSubtreeIfNeeded()
         vc.view = root
         pop.contentViewController = vc
-        pop.contentSize = NSSize(width: 320, height: max(180, stack.fittingSize.height + 24))
+        pop.contentSize = NSSize(width: 356, height: max(200, stack.fittingSize.height + 24))
         patrolInfoPopover = pop
 #if !MULTI_UI_TEST
         if patrolInfoButton.window != nil {
@@ -4491,6 +4537,20 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             return
         }
         let targetOptions = registry
+        var nameCounts: [String: Int] = [:]
+        for opt in targetOptions { nameCounts[opt.name, default: 0] += 1 }
+        let loadedCounts: [Data: Int] = Dictionary(uniqueKeysWithValues: (selectionPreview?.profiles ?? []).map { ($0.option.id, $0.names.count) })
+        func pillDisplayTitle(_ option: ProfileOption, checked: Bool) -> String {
+            let dupTag = (nameCounts[option.name] ?? 0) > 1 ? " · \(String(option.uid.prefix(4)))" : ""
+            let suffix = option.isCurrent ? " · 当前" : ""
+            let prefix = checked ? "✓ " : ""
+            return "\(prefix)\(option.name)\(dupTag)\(suffix)"
+        }
+        func pillTooltip(_ option: ProfileOption) -> String {
+            let suffix = option.isCurrent ? "（当前订阅）" : ""
+            let countNote = loadedCounts[option.id].map { " · \($0) 节点" } ?? ""
+            return "\(option.name) [\(option.uid)]\(countNote)\(suffix)"
+        }
         let targetKeys = targetOptions.map { ($0.id, $0.name, $0.isCurrent) }
         let canReuse = targetKeys.count == renderedPillKeys.count &&
             subPillsStack.arrangedSubviews.count == targetKeys.count &&
@@ -4500,9 +4560,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             for (idx, option) in targetOptions.enumerated() {
                 guard let pill = subPillsStack.arrangedSubviews[idx] as? MultiClearGlassButton else { continue }
                 let isChecked = selected.contains(option.id)
-                let suffix = option.isCurrent ? " · 当前" : ""
-                let prefix = isChecked ? "✓ " : ""
-                let title = "\(prefix)\(option.name)\(suffix)"
+                let title = pillDisplayTitle(option, checked: isChecked)
                 let style: MultiClearGlassStyle = isChecked ? .clearPrimary : .clearSecondary
                 let dotColor = option.isCurrent ? MultiPalette.success : (isChecked ? MultiPalette.accent : MultiPalette.faint)
                 let enabled = !busy
@@ -4511,6 +4569,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 if pill.leadingDotColor != dotColor { pill.leadingDotColor = dotColor }
                 if pill.isEnabled != enabled { pill.isEnabled = enabled }
                 if pill.tag != idx { pill.tag = idx }
+                pill.toolTip = pillTooltip(option)
             }
             return
         }
@@ -4521,10 +4580,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         renderedPillKeys = targetKeys
         for (idx, option) in targetOptions.enumerated() {
             let isChecked = selected.contains(option.id)
-            let suffix = option.isCurrent ? " · 当前" : ""
-            let prefix = isChecked ? "✓ " : ""
             let pill = MultiClearGlassButton(
-                title: "\(prefix)\(option.name)\(suffix)",
+                title: pillDisplayTitle(option, checked: isChecked),
                 style: isChecked ? .clearPrimary : .clearSecondary,
                 height: 28,
                 hPadding: 12,
@@ -4532,7 +4589,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             )
             pill.leadingDotColor = option.isCurrent ? MultiPalette.success : (isChecked ? MultiPalette.accent : MultiPalette.faint)
             pill.tag = idx
-            pill.toolTip = option.name + suffix
+            pill.toolTip = pillTooltip(option)
             pill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             pill.widthAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
             pill.widthAnchor.constraint(greaterThanOrEqualToConstant: 70).isActive = true
@@ -4853,6 +4910,12 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         regionStripView?.isHidden = !showStrip
         regionStripHeightConstraint?.constant = showStrip ? 26 : 0
         regionStripTopConstraint?.constant = showStrip ? 4 : 0
+        if !isHistory && !showChips && showStrip {
+            regionStripHintLabel.stringValue = "共 \(total) 个节点 · 点右侧「秒测延迟」可 0 流量快速探活"
+            regionStripHintLabel.isHidden = false
+        } else {
+            regionStripHintLabel.isHidden = true
+        }
         let currentFilter = isHistory ? historyRegionFilter : activeRegionFilter
         if let cf = currentFilter, !showChips || (counts[cf] ?? 0) == 0 {
             if isHistory { historyRegionFilter = nil } else { activeRegionFilter = nil }
@@ -7149,8 +7212,8 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
     private func cells(_ row: MultiRow) -> [String] {
         guard let m = row.measurement else {
+            let fallbackType = row.effectiveNodeType ?? "—"
             if let alive = row.probeAlive {
-                let pType = row.probeNodeType ?? "—"
                 let lat = (alive && row.probeLatencyMs != nil) ? String(format: "%.1f ms", row.probeLatencyMs!) : "超时"
                 let jit = (alive && row.probeJitterMs != nil) ? String(format: "%.1f ms", row.probeJitterMs!) : "—"
                 let fail: String
@@ -7159,9 +7222,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 } else {
                     fail = "—"
                 }
-                return ["\(row.index + 1)", row.profileName, row.nodeName, pType, "—", lat, fail, jit, row.state]
+                return ["\(row.index + 1)", row.profileName, row.nodeName, fallbackType, "—", lat, fail, jit, row.state]
             }
-            return ["\(row.index + 1)", row.profileName, row.nodeName, "—", "—", "—", "—", "—", row.state]
+            return ["\(row.index + 1)", row.profileName, row.nodeName, fallbackType, "—", "—", "—", "—", row.state]
         }
         let failures = m.headAttempts > 0 ? 100.0 * Double(m.headAttempts - m.headSuccesses) / Double(m.headAttempts) : 100
         let speed = String(format: "%.2f MiB/s", m.downloadBytesPerSecond / 1_048_576)
@@ -7542,6 +7605,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func setViewMode(_ target: MultiWorkbenchViewMode, announce: Bool = true) {
+        patrolInfoPopover?.performClose(nil)
         guard viewMode != target else {
             if target == .history { refreshHistoryLeaderboard() }
             return
