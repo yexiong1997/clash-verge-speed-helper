@@ -8038,8 +8038,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
         }
         if id == "latency", let m = item.measurement {
-            let field = label(text, size: 11.5, color: MultiPalette.text, monospacedDigits: true)
-            field.toolTip = String(format: "HEAD 延迟 %.1f ms", m.latencyMilliseconds)
+            let latColor: NSColor = m.latencyMilliseconds <= 80 ? MultiPalette.success : (m.latencyMilliseconds >= 260 ? MultiPalette.warning : MultiPalette.text)
+            let field = label(text, size: 11.5, color: latColor, monospacedDigits: true)
+            field.toolTip = String(format: "HEAD 延迟 %.1f ms（成功 %d/%d 次）", m.latencyMilliseconds, m.headSuccesses, m.headAttempts)
             return centeredCell(field, align: .right)
         }
         if id == "latency", item.measurement == nil, let alive = item.probeAlive {
@@ -8048,6 +8049,40 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let field = label(text, size: 11.5, color: latColor, monospacedDigits: true)
             field.toolTip = alive ? String(format: "0 流量探活延迟 %.1f ms（尚未下载测速）", latVal) : "0 流量探活超时/不可用"
             return centeredCell(field, align: .right)
+        }
+        if id == "failure" {
+            let lossPct: Double?
+            let lossTip: String?
+            if let m = item.measurement, m.headAttempts > 0 {
+                lossPct = 100.0 * Double(m.headAttempts - m.headSuccesses) / Double(m.headAttempts)
+                lossTip = "HEAD 探测成功 \(m.headSuccesses)/\(m.headAttempts) 次"
+            } else if let att = item.probeHeadAttempts, att > 0, let ok = item.probeHeadSuccesses {
+                lossPct = 100.0 * Double(att - ok) / Double(att)
+                lossTip = "0 流量探活成功 \(ok)/\(att) 次"
+            } else {
+                lossPct = nil
+                lossTip = nil
+            }
+            if let pct = lossPct {
+                let col: NSColor = pct > 20 ? MultiPalette.danger : (pct > 0 ? MultiPalette.warning : MultiPalette.muted)
+                let weight: NSFont.Weight = pct > 0 ? .semibold : .regular
+                let field = NSTextField(labelWithString: text)
+                field.font = .monospacedDigitSystemFont(ofSize: 12, weight: weight)
+                field.textColor = col
+                field.toolTip = lossTip
+                return centeredCell(field, align: .right)
+            }
+        }
+        if id == "jitter" {
+            let jitVal: Double? = item.measurement?.jitterMilliseconds ?? (item.probeAlive == true ? item.probeJitterMs : nil)
+            if let jit = jitVal {
+                let col: NSColor = jit >= 50 ? MultiPalette.danger : (jit >= 25 ? MultiPalette.warning : MultiPalette.muted)
+                let field = NSTextField(labelWithString: text)
+                field.font = .monospacedDigitSystemFont(ofSize: 12, weight: jit >= 25 ? .semibold : .regular)
+                field.textColor = col
+                field.toolTip = String(format: "延迟抖动 %.1f ms（越小越稳）", jit)
+                return centeredCell(field, align: .right)
+            }
         }
         if id == "score" {
             let hasScore = item.eligibleScore != nil
@@ -8352,8 +8387,11 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let thirdItem: MultiTelemetryStripView.Item = hero.healthPenalty > 0
             ? .init(title: "健康扣分", value: String(format: "-%.1f", hero.healthPenalty), valueColor: MultiPalette.danger)
             : .init(title: "样本", value: "\(hero.successCount)/\(hero.totalCount)", valueColor: MultiPalette.text)
+        let heroLatColor: NSColor = hero.successCount == 0
+            ? MultiPalette.faint
+            : (hero.weightedMedianLatencyMs <= 80 ? MultiPalette.success : (hero.weightedMedianLatencyMs >= 260 ? MultiPalette.warning : MultiPalette.text))
         champTelemetryStrip.items = [
-            .init(title: "典型延迟", value: latText, valueColor: hero.successCount > 0 ? MultiPalette.text : MultiPalette.faint),
+            .init(title: "典型延迟", value: latText, valueColor: heroLatColor),
             .init(title: "可用率", value: "\(availPct)%", valueColor: availColor),
             thirdItem
         ]
@@ -8462,7 +8500,15 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         case "latency":
             text = summary.successCount > 0 ? String(format: "%.1f ms", summary.weightedMedianLatencyMs) : "—"
             align = .right
-            color = summary.successCount > 0 ? MultiPalette.text : MultiPalette.faint
+            if summary.successCount == 0 {
+                color = MultiPalette.faint
+            } else if summary.weightedMedianLatencyMs <= 80 {
+                color = MultiPalette.success
+            } else if summary.weightedMedianLatencyMs >= 260 {
+                color = MultiPalette.warning
+            } else {
+                color = MultiPalette.text
+            }
         case "failure":
             text = String(format: "%.0f%%", summary.availabilityRate * 100)
             align = .right

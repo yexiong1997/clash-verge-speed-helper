@@ -657,7 +657,13 @@ tbody td:nth-child(1){text-align:center}
 .score-testing{color:var(--accent);font-weight:600}
 .score-failed{color:var(--danger);font-weight:600}
 .score-penalty{color:var(--danger);font-weight:650}
+.lat-good{color:var(--ok);font-weight:600}
+.lat-warn{color:var(--warn);font-weight:600}
+.lat-bad{color:var(--danger);font-weight:600}
 .loss-warn{color:var(--warn);font-weight:600}
+.loss-bad{color:var(--danger);font-weight:650}
+.jitter-warn{color:var(--warn);font-weight:600}
+.jitter-bad{color:var(--danger);font-weight:600}
 .avail-mid{color:var(--warn);font-weight:600}
 .avail-low{color:var(--danger);font-weight:650}
 

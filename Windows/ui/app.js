@@ -728,8 +728,23 @@ function updateRowEntry(entry, row, maxSpeed, isRankOne = false, isCurrent = fal
       td.textContent = v;
       td.title = i === 6 && row.successes != null ? `${v}（${row.successes}/6 次成功）` : v;
     }
-    if (i === 5) td.classList.toggle("latency-cell", row.latency != null || row.probe_alive === true);
-    if (i === 6) td.classList.toggle("loss-warn", row.successes != null && row.successes < 6);
+    if (i === 5) {
+      td.classList.toggle("latency-cell", row.latency != null || row.probe_alive === true);
+      td.classList.toggle("lat-good", latVal != null && latVal <= 80);
+      td.classList.toggle("lat-warn", latVal != null && latVal >= 260);
+      td.classList.toggle("lat-bad", row.latency == null && row.probe_alive === false);
+    }
+    if (i === 6) {
+      const lossNum = row.successes != null
+        ? Math.round((6 - row.successes) * 100 / 6)
+        : (row.probe_attempts > 0 && row.probe_successes != null ? Math.round((row.probe_attempts - row.probe_successes) * 100 / row.probe_attempts) : 0);
+      td.classList.toggle("loss-warn", lossNum > 0 && lossNum <= 20);
+      td.classList.toggle("loss-bad", lossNum > 20);
+    }
+    if (i === 7) {
+      td.classList.toggle("jitter-warn", jitVal != null && jitVal >= 25 && jitVal < 50);
+      td.classList.toggle("jitter-bad", jitVal != null && jitVal >= 50);
+    }
     if (i === 8) {
       td.classList.toggle("score-top", Boolean(row.eligible && row.score != null));
       td.classList.toggle("score-testing", scoreTone === "testing");
@@ -948,6 +963,8 @@ function renderHistoryRows() {
 
     const tdLat = document.createElement("td");
     tdLat.classList.toggle("latency-cell", s.success_count > 0);
+    tdLat.classList.toggle("lat-good", s.success_count > 0 && s.weighted_median_latency_ms <= 80);
+    tdLat.classList.toggle("lat-warn", s.success_count > 0 && s.weighted_median_latency_ms >= 260);
     tdLat.textContent = s.success_count > 0 ? `${s.weighted_median_latency_ms.toFixed(0)} ms` : "—";
     tr.append(tdLat);
 
