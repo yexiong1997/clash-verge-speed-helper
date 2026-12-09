@@ -11,7 +11,7 @@
  	PacketLoss    float64        `json:"packet_loss"`
 --- /dev/null
 +++ b/cmd/verified-worker/main.go
-@@ -0,0 +1,709 @@
+@@ -0,0 +1,796 @@
 +// Verified JSON worker, derived from faceair/clash-speedtest v1.8.6
 +// (GPL-3.0); see the accompanying source patch and provenance notice.
 +package main
@@ -27,6 +27,7 @@
 +	"net/url"
 +	"os"
 +	"regexp"
++	"sort"
 +	"strconv"
 +	"strings"
 +	"sync"
@@ -222,7 +223,8 @@
 +	res := resultV1{Version: 1, NodeName: name, NodeType: p.Type().String(),
 +		HeadAttempts: 6, ExpectedBytes: chunk * int64(o.streams)}
 +	emitProgress(progressOut, "head", 0, res.ExpectedBytes, 0)
-+	latencies := testHeads(p, target, o.latency)
++	heads := testHeads(p, target, o.latency)
++	latencies := heads.latencies
 +	res.HeadSuccesses = len(latencies)
 +	if len(latencies) > 0 {
 +		// Drop the single cold TCP/proxy/TLS handshake sample (latencies[0])
@@ -244,7 +246,18 @@
 +		}
 +		res.JitterMS = math.Sqrt(variance / float64(len(steady)))
 +	}
++	// Fast-fail completely unreachable nodes (transport/dial/timeout errors with
++	// zero HTTP responses) instead of stalling additional seconds on GET streams.
++	// Nodes that answered HEAD with HTTP errors (e.g. 503/302) still run GET.
++	if heads.httpResponses == 0 && heads.transportErrors > 0 {
++		if json.NewEncoder(out).Encode(res) != nil {
++			return 1
++		}
++		return 0
++	}
 +	var progressBytes atomic.Int64
++	var firstBodyOffsetNs atomic.Int64
++	firstBodyOffsetNs.Store(-1)
 +	emitProgress(progressOut, "download", 0, res.ExpectedBytes, 0)
 +	results := make(chan transfer, o.streams)
 +	var wg sync.WaitGroup
@@ -260,7 +273,7 @@
 +				results <- v
 +				wg.Done()
 +			}()
-+			v = download(p, target, chunk, o.timeout, &progressBytes)
++			v = download(p, target, chunk, o.timeout, started, &firstBodyOffsetNs, &progressBytes)
 +		}()
 +	}
 +	var tickerWg sync.WaitGroup
@@ -284,6 +297,12 @@
 +						cur = res.ExpectedBytes
 +					}
 +					elapsed := time.Since(started).Seconds()
++					if off := firstBodyOffsetNs.Load(); off >= 0 {
++						bodyElapsed := elapsed - float64(off)/float64(time.Second)
++						if bodyElapsed > 0 {
++							elapsed = bodyElapsed
++						}
++					}
 +					bps := 0.0
 +					if cur > 0 && elapsed > 0 {
 +						denom := elapsed
@@ -306,14 +325,21 @@
 +	elapsed := time.Since(started).Seconds()
 +	close(results)
 +	res.DownloadComplete = true
++	completedSpans := make([]transfer, 0, o.streams)
 +	for v := range results {
 +		res.ReceivedBytes += v.bytes
 +		if !v.ok {
 +			res.DownloadComplete = false
++		} else {
++			completedSpans = append(completedSpans, v)
 +		}
 +	}
-+	if res.DownloadComplete && elapsed > 0 {
-+		res.DownloadBytesPerSecond = float64(res.ReceivedBytes) / elapsed
++	activeSec := activeTransferSeconds(completedSpans)
++	if activeSec <= 0 {
++		activeSec = elapsed
++	}
++	if res.DownloadComplete && activeSec > 0 {
++		res.DownloadBytesPerSecond = float64(res.ReceivedBytes) / activeSec
 +	} else {
 +		res.DownloadComplete = false
 +		res.DownloadBytesPerSecond = 0
@@ -631,10 +657,17 @@
 +		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 +}
 +
-+func testHeads(p constant.Proxy, target string, timeout time.Duration) []time.Duration {
++type headSummary struct {
++	latencies       []time.Duration
++	httpResponses   int
++	transportErrors int
++}
++
++func testHeads(p constant.Proxy, target string, timeout time.Duration) headSummary {
 +	c := clientFor(p, timeout)
 +	defer c.CloseIdleConnections()
-+	latencies := make([]time.Duration, 0, 6)
++	summary := headSummary{latencies: make([]time.Duration, 0, 6)}
++	consecutiveTransportErrors := 0
 +	for i := 0; i < 6; i++ {
 +		req, err := http.NewRequest(http.MethodHead, target, nil)
 +		if err != nil {
@@ -643,19 +676,65 @@
 +		start := time.Now()
 +		resp, err := c.Do(req)
 +		if err != nil {
++			summary.transportErrors++
++			consecutiveTransportErrors++
++			// Two consecutive transport-level failures with zero HTTP responses
++			// mean the node/tunnel cannot connect; abort remaining probes early.
++			if summary.httpResponses == 0 && consecutiveTransportErrors >= 2 {
++				break
++			}
 +			continue
 +		}
++		consecutiveTransportErrors = 0
++		summary.httpResponses++
 +		resp.Body.Close()
 +		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-+			latencies = append(latencies, time.Since(start))
++			summary.latencies = append(summary.latencies, time.Since(start))
 +		}
 +	}
-+	return latencies
++	return summary
 +}
 +
 +type transfer struct {
-+	bytes int64
-+	ok    bool
++	bytes    int64
++	ok       bool
++	startOff time.Duration
++	endOff   time.Duration
++}
++
++// activeTransferSeconds merges overlapping per-stream body-transfer intervals
++// to measure aggregate concurrent payload throughput excluding cold dial/TLS/TTFB.
++func activeTransferSeconds(spans []transfer) float64 {
++	type interval struct{ start, end time.Duration }
++	intervals := make([]interval, 0, len(spans))
++	for _, s := range spans {
++		if s.endOff > s.startOff {
++			intervals = append(intervals, interval{start: s.startOff, end: s.endOff})
++		}
++	}
++	if len(intervals) == 0 {
++		return 0
++	}
++	sort.Slice(intervals, func(i, j int) bool {
++		if intervals[i].start != intervals[j].start {
++			return intervals[i].start < intervals[j].start
++		}
++		return intervals[i].end < intervals[j].end
++	})
++	var total time.Duration
++	curStart, curEnd := intervals[0].start, intervals[0].end
++	for _, iv := range intervals[1:] {
++		if iv.start <= curEnd {
++			if iv.end > curEnd {
++				curEnd = iv.end
++			}
++		} else {
++			total += curEnd - curStart
++			curStart, curEnd = iv.start, iv.end
++		}
++	}
++	total += curEnd - curStart
++	return total.Seconds()
 +}
 +
 +var contentRange = regexp.MustCompile(`(?i)^bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)$`)
@@ -694,7 +773,7 @@
 +	return n, err
 +}
 +
-+func download(p constant.Proxy, target string, size int64, timeout time.Duration, counter *atomic.Int64) transfer {
++func download(p constant.Proxy, target string, size int64, timeout time.Duration, started time.Time, firstBodyOffsetNs *atomic.Int64, counter *atomic.Int64) transfer {
 +	c := downloadClientFor(p, timeout)
 +	defer c.CloseIdleConnections()
 +	reqCtx, reqCancel := context.WithTimeout(context.Background(), overallDownloadTimeout(timeout, size))
@@ -714,12 +793,20 @@
 +		(resp.StatusCode == http.StatusPartialContent && !validRange(resp.Header, size)) {
 +		return transfer{}
 +	}
++	bodyStart := time.Since(started)
++	if firstBodyOffsetNs != nil {
++		firstBodyOffsetNs.CompareAndSwap(-1, bodyStart.Nanoseconds())
++	}
 +	stallTimer := time.AfterFunc(timeout, reqCancel)
 +	defer stallTimer.Stop()
 +	// size+1 distinguishes a genuine EOF at exactly size from excess data.
 +	r := &io.LimitedReader{R: &idleReader{r: resp.Body, timeout: timeout, timer: stallTimer}, N: size + 1}
 +	n, readErr := io.Copy(io.Discard, &countingReader{r: r, total: counter})
-+	return transfer{bytes: n, ok: readErr == nil && n == size && r.N > 0}
++	bodyEnd := time.Since(started)
++	if bodyEnd < bodyStart {
++		bodyEnd = bodyStart
++	}
++	return transfer{bytes: n, ok: readErr == nil && n == size && r.N > 0, startOff: bodyStart, endOff: bodyEnd}
 +}
 --- /dev/null
 +++ b/cmd/verified-worker/output_unix.go

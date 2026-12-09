@@ -55,6 +55,9 @@ class Target(http.server.BaseHTTPRequestHandler):
             if first_cold:
                 time.sleep(0.14)
             self.send_response(200)
+        elif self.path == "/hang-head":
+            time.sleep(1.5)
+            return
         else:
             if self.path == "/forbidden-redirect":
                 type(self).redirected += 1
@@ -82,6 +85,9 @@ class Target(http.server.BaseHTTPRequestHandler):
         elif self.path == "/good-range":
             self.send_response(206)
             self.send_header("Content-Range", f"bytes 0-{SIZE - 1}/{SIZE}")
+        elif self.path == "/slow-ttfb":
+            time.sleep(0.16)
+            self.send_response(200)
         else:
             self.send_response(200)
         length = SIZE + 1 if self.path == "/oversized" else SIZE
@@ -250,6 +256,7 @@ def main():
                 expected = {
                     "/good": (6, True, SIZE * 2),
                     "/cold-first-head": (6, True, SIZE * 2),
+                    "/slow-ttfb": (6, True, SIZE * 2),
                     "/good-range": (6, True, SIZE * 2),
                     "/bad-head": (0, True, SIZE * 2),
                     "/redirect": (0, False, 0),
@@ -284,7 +291,23 @@ def main():
                             assert obj["latency_ms"] < 60.0 and obj["jitter_ms"] < 30.0, (
                                 f"cold first HEAD distorted steady latency/jitter: {obj}"
                             )
+                        if path == "/slow-ttfb":
+                            # 128 B body written instantly after 160 ms TTFB; body-only
+                            # speed must vastly exceed 128 / 0.16 = 800 B/s.
+                            assert obj["download_bytes_per_second"] > 5_000, (
+                                f"TTFB delay polluted download throughput: {obj}"
+                            )
                         print(f"PASS {config_arg} {path}")
+                # Dead/blackholed node transport fail-fast: 2x500ms HEAD timeouts -> skip GET (<2.2s vs >3.3s)
+                t0 = time.monotonic()
+                p_dead = run_case(command, port, target_port, "/hang-head", home=home)
+                dead_elapsed = time.monotonic() - t0
+                assert p_dead.returncode == 0 and p_dead.stderr == b""
+                dead_obj = json.loads(p_dead.stdout)
+                assert dead_obj["head_attempts"] == 6 and dead_obj["head_successes"] == 0
+                assert dead_obj["download_complete"] is False and dead_obj["received_bytes"] == 0
+                assert dead_elapsed < 2.2, f"dead node did not fail-fast: {dead_elapsed:.2f}s"
+                print(f"PASS /hang-head transport fail-fast ({dead_elapsed:.2f}s)")
                 assert Target.redirected == 0, "a redirect was followed"
                 for regex, config in ((r"\Amissing\z", None), ("[", None),
                                       (r"\Asynthetic-node\z", "not: [valid\n" + SECRET)):
