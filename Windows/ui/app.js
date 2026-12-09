@@ -6,13 +6,13 @@ let viewMode = "live", historyWindow = "7d", historySelectedOnly = false, histor
 let activeRegionFilter = "all", historyRegionFilter = "all", lastRegionChipSig = "";
 const REGION_ORDER = ["HK", "JP", "SG", "US", "TW", "KR", "EU"];
 const REGION_CHIP_LABELS = {
-  HK: "🇭🇰 香港",
-  JP: "🇯🇵 日本",
-  SG: "🇸🇬 新加坡",
-  US: "🇺🇸 美国",
-  TW: "🇹🇼 台湾",
-  KR: "🇰🇷 韩国",
-  EU: "🇪🇺 欧洲",
+  HK: "香港",
+  JP: "日本",
+  SG: "新加坡",
+  US: "美国",
+  TW: "台湾",
+  KR: "韩国",
+  EU: "欧洲",
 };
 let historySummaries = [], historyActiveKey = null;
 const historySelectedKeys = new Set();
@@ -219,6 +219,10 @@ function activeHeroRow() {
     const liveRows = state.rows.filter(r => r.live);
     if (liveRows.length) return liveRows.sort((a, b) => (b.live.bps || 0) - (a.live.bps || 0))[0];
   }
+  const bestProbed = state.rows
+    .filter(r => r.eligible && r.probe_alive === true && r.probe_latency != null)
+    .sort((a, b) => a.probe_latency - b.probe_latency)[0];
+  if (bestProbed) return bestProbed;
   return vis[0] || null;
 }
 
@@ -450,11 +454,14 @@ function renderProfiles() {
   if (sig !== lastProfilesSig) {
     lastProfilesSig = sig;
     host.replaceChildren();
+    const nameCounts = {};
+    for (const p of state.profiles) nameCounts[p.name] = (nameCounts[p.name] || 0) + 1;
     for (const p of state.profiles) {
       const compatible = p.compatible !== false;
       const button = document.createElement("button");
       button.className = `profile-chip${p.selected ? " selected" : ""}${p.current ? " current" : ""}${compatible ? "" : " incompatible"}`;
-      button.textContent = compatible ? p.name : `${p.name}（不支持）`;
+      const dupTag = nameCounts[p.name] > 1 ? ` · ${String(p.uid || "").slice(0, 4)}` : "";
+      button.textContent = compatible ? `${p.name}${dupTag}` : `${p.name}${dupTag}（不支持）`;
       const metaParts = [];
       if (p.current) metaParts.push("当前");
       if (compatible && p.node_count > 0) metaParts.push(`${p.node_count} 节点`);
@@ -1304,6 +1311,9 @@ function updateFilterPills() {
 function renderRegionStrip() {
   const strip = $("region-strip");
   const chipsHost = $("region-chips");
+  const hintEl = $("region-hint");
+  const selectFilteredBtn = $("select-filtered-btn");
+  const uncheckDeadBtn = $("uncheck-dead-btn");
   const probeBtn = $("probe-btn");
   const stepper = $("funnel-stepper");
   if (!strip || !chipsHost) return;
@@ -1327,6 +1337,53 @@ function renderRegionStrip() {
   const effFilter = isHistory ? historyRegionFilter : activeRegionFilter;
   const showStrip = isHistory ? showChips : (sourceItems.length > 0 || Boolean(state.probing));
   strip.hidden = !showStrip;
+  if (hintEl) {
+    if (!isHistory && !showChips && showStrip) {
+      hintEl.textContent = `共 ${sourceItems.length} 个节点 · 点右侧「秒测延迟」可 0 流量快速探活`;
+      hintEl.hidden = false;
+    } else {
+      hintEl.hidden = true;
+    }
+  }
+  if (selectFilteredBtn) {
+    if (!isHistory && !state.running && !busy) {
+      const filterActive = activeRegionFilter !== "all" ||
+        ($("status-filter")?.value || "all") !== "all" ||
+        Boolean(($("search")?.value || "").trim());
+      const vis = visible();
+      const visEligible = vis.filter(r => r.eligible);
+      const targets = visEligible.length ? visEligible : vis;
+      const targetKeys = new Set(targets.map(key));
+      const curSelected = selectedNodes();
+      const alreadyExact = curSelected.length === targetKeys.size && curSelected.every(r => targetKeys.has(key(r)));
+      if (filterActive && targets.length > 0 && !alreadyExact) {
+        selectFilteredBtn.textContent = `仅勾这 ${targets.length} 项`;
+        selectFilteredBtn.hidden = false;
+        selectFilteredBtn.disabled = false;
+      } else {
+        selectFilteredBtn.hidden = true;
+      }
+    } else {
+      selectFilteredBtn.hidden = true;
+    }
+  }
+  if (uncheckDeadBtn) {
+    if (!isHistory && !state.running && !busy) {
+      const checked = selectedNodes();
+      const deadChecked = checked.filter(r =>
+        r.probe_alive === false || ["无效", "失败", "超时", "不可用", "秒扫不可用", "初筛无效"].includes(r.state)
+      );
+      if (deadChecked.length > 0 && checked.length > deadChecked.length) {
+        uncheckDeadBtn.textContent = `剔除 ${deadChecked.length} 死节点`;
+        uncheckDeadBtn.hidden = false;
+        uncheckDeadBtn.disabled = false;
+      } else {
+        uncheckDeadBtn.hidden = true;
+      }
+    } else {
+      uncheckDeadBtn.hidden = true;
+    }
+  }
   if (probeBtn) {
     probeBtn.hidden = isHistory;
     probeBtn.disabled = Boolean(state.running || busy || sourceItems.length === 0);
@@ -1668,8 +1725,15 @@ function render() {
   }
   const hero = activeHeroRow();
   const heroReady = viewMode === "history" ? Boolean(hero && hero.available !== false) : Boolean(winner());
+  const heroIsCurrent = Boolean(hero && isActiveUsingRow(hero));
   $("retest-best").disabled = blocked || !heroReady;
-  $("switch-best").disabled = blocked || !heroReady || unknown;
+  if (heroIsCurrent && heroReady) {
+    $("switch-best").textContent = "✓ 已在使用";
+    $("switch-best").disabled = true;
+  } else {
+    $("switch-best").textContent = "切换最优";
+    $("switch-best").disabled = blocked || !heroReady || unknown;
+  }
   $("undo").disabled = blocked || !state.undo || unknown;
   $("continue").disabled = blocked || !state.pending?.ready || unknown;
   if ($("clear-history")) $("clear-history").disabled = blocked;
@@ -1976,6 +2040,40 @@ if ($("probe-btn")) {
     if (typeof api().probe_nodes !== "function") return;
     runBusy(async () => {
       await call("probe_nodes", {});
+    });
+  };
+}
+if ($("select-filtered-btn")) {
+  $("select-filtered-btn").onclick = () => {
+    if (busy || state.running || viewMode !== "live") return;
+    const vis = visible();
+    const visEligible = vis.filter(r => r.eligible);
+    const targets = visEligible.length ? visEligible : vis;
+    if (!targets.length) return;
+    runBusy(async () => {
+      await call("set_selection", {
+        profiles: activeProfileUids(),
+        nodes: targets.map(r => ({uid: r.uid, name: r.name}))
+      });
+      notify(`已仅勾选当前筛选出的 ${targets.length} 个节点`);
+    });
+  };
+}
+if ($("uncheck-dead-btn")) {
+  $("uncheck-dead-btn").onclick = () => {
+    if (busy || state.running || viewMode !== "live") return;
+    const checked = selectedNodes();
+    const aliveKept = checked.filter(r =>
+      !(r.probe_alive === false || ["无效", "失败", "超时", "不可用", "秒扫不可用", "初筛无效"].includes(r.state))
+    );
+    const removed = checked.length - aliveKept.length;
+    if (removed <= 0 || !aliveKept.length) return;
+    runBusy(async () => {
+      await call("set_selection", {
+        profiles: activeProfileUids(),
+        nodes: aliveKept.map(r => ({uid: r.uid, name: r.name}))
+      });
+      notify(`已剔除 ${removed} 个不可用节点，剩余 ${aliveKept.length} 个待测节点`);
     });
   };
 }
@@ -2606,6 +2704,11 @@ document.addEventListener("keydown", event => {
     if (k === "2" && !event.shiftKey) {
       event.preventDefault();
       setViewMode("history");
+      return;
+    }
+    if (k === "p" && event.shiftKey) {
+      event.preventDefault();
+      if (!busy && !state.running && viewMode === "live") $("probe-btn")?.click();
       return;
     }
     if (event.key === "." && !event.shiftKey) {

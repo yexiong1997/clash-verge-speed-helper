@@ -1215,11 +1215,16 @@ process.stdin.on('end', () => {
         html = (ROOT / "Windows/ui/index.html").read_text(encoding="utf-8")
         css = (ROOT / "Windows/ui/styles.css").read_text(encoding="utf-8")
         self.assertIn('id="region-strip"', html)
+        self.assertIn('id="region-hint"', html)
+        self.assertIn('id="select-filtered-btn"', html)
+        self.assertIn('id="uncheck-dead-btn"', html)
         self.assertIn('id="probe-btn"', html)
         self.assertIn('id="funnel-stepper"', html)
         self.assertIn('id="patrol-pop-log"', html)
         self.assertIn(".region-chip.active", css)
         self.assertIn(".score-alive", css)
+        self.assertIn("--ease-out", css)
+        self.assertIn("scale(0.97)", css)
         rows = [
             {"uid": "p1", "profile": "SubA", "name": "SG-Dead", "region": "SG", "state": "不可用",
              "eligible": True, "score": None, "speed": None, "latency": None, "jitter": None, "successes": None,

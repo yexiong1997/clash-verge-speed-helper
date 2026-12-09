@@ -764,6 +764,15 @@ tr.is-rank-1 .hist-rank-text{color:var(--accent)}
 }
 .region-chip:hover{background:var(--selected-bg);color:var(--text)}
 .region-chip.active{background:var(--selected-bg);border-color:var(--selected-border);color:var(--accent);font-weight:650}
+.region-strip-left{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.region-hint{font-size:11.5px;color:var(--text-muted)}
+.strip-action-btn{
+  height:22px;padding:0 8px;border-radius:11px;font-size:11px;font-weight:600;
+  border:1px solid var(--selected-border);background:var(--selected-bg);color:var(--accent);
+}
+.strip-action-danger{
+  border-color:var(--danger-border);background:var(--danger-bg);color:var(--danger);
+}
 .region-strip-right{display:flex;align-items:center;gap:8px;margin-left:auto;flex-shrink:0}
 .funnel-stepper{font-size:11px;font-weight:650;color:var(--accent);font-variant-numeric:tabular-nums}
 .probe-btn{

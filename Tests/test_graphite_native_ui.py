@@ -498,6 +498,12 @@ extension MultiAppDelegate {
               patrolInfoPopover != nil && autopilotEventLog.events.count == 1)
         patrolInfoPopover?.close(); patrolInfoPopover = nil
 
+        rows = probedRows
+        updateTrayMenu()
+        check("tray menu populates Top-3 quick-switch candidates from probed/scored rows",
+              trayQuickSwitchMenuItem.isEnabled && trayQuickSwitchSubmenu.items.count == 2 &&
+              trayQuickSwitchSubmenu.items[0].title.contains("HK-Fast"))
+
         let termWhileIdle = applicationShouldTerminate(NSApp)
         check("applicationShouldTerminate exits cleanly when idle", termWhileIdle == .terminateNow && closed)
         window.close()

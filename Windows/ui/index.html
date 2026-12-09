@@ -101,9 +101,14 @@
         </div>
       </div>
       <div id="region-strip" class="region-strip" hidden>
-        <div id="region-chips" class="region-chips" role="group" aria-label="地区快捷筛选"></div>
+        <div class="region-strip-left">
+          <div id="region-chips" class="region-chips" role="group" aria-label="地区快捷筛选"></div>
+          <span id="region-hint" class="region-hint" hidden></span>
+          <button type="button" id="select-filtered-btn" class="strip-action-btn" hidden title="仅勾选当前筛选出的节点，自动取消其余未显示节点">仅勾筛出</button>
+        </div>
         <div class="region-strip-right">
           <span id="funnel-stepper" class="funnel-stepper" hidden></span>
+          <button type="button" id="uncheck-dead-btn" class="strip-action-btn strip-action-danger" hidden title="一键取消勾选所有探活或测速不可用节点">剔除死节点</button>
           <button type="button" id="probe-btn" class="probe-btn" title="0 流量高并发探活所有勾选节点（不下载测试文件），约 2 秒排清死节点并测出延迟与抖动">⚡ 秒测延迟</button>
         </div>
       </div>

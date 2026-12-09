@@ -2525,6 +2525,9 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let trayStopRunItem = NSMenuItem(title: "停止当前测速", action: #selector(stopFromTray(_:)), keyEquivalent: "")
     private let trayStopScheduleItem = NSMenuItem(title: "停止定时测速", action: #selector(stopScheduleFromTray(_:)), keyEquivalent: "")
     private let trayStopPatrolItem = NSMenuItem(title: "停止智能巡检", action: #selector(stopPatrolFromTray(_:)), keyEquivalent: "")
+    private let trayProbeItem = NSMenuItem(title: "⚡ 0流量秒测延迟", action: #selector(probeFromTray(_:)), keyEquivalent: "")
+    private let trayQuickSwitchMenuItem = NSMenuItem(title: "快速切换 Top 3", action: nil, keyEquivalent: "")
+    private let trayQuickSwitchSubmenu = NSMenu(title: "快速切换 Top 3")
     private let trayQuitItem = NSMenuItem(title: "退出应用", action: #selector(quitAppFromTray(_:)), keyEquivalent: "q")
     private let subPillsStack = NSStackView()
     private let champCardView = MultiChampionCardView()
@@ -2769,6 +2772,12 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let actionMenuItem = NSMenuItem()
         mainMenu.addItem(actionMenuItem)
         let actionMenu = NSMenu(title: "操作")
+        let probeMenuItem = NSMenuItem(title: "秒测延迟（0 流量）", action: #selector(startInstantProbe(_:)), keyEquivalent: "P")
+        probeMenuItem.target = self
+        actionMenu.addItem(probeMenuItem)
+        let funnelMenuItem = NSMenuItem(title: "智能优选（漏斗）", action: #selector(startFunnelTest(_:)), keyEquivalent: "L")
+        funnelMenuItem.target = self
+        actionMenu.addItem(funnelMenuItem)
         let stopMenuItem = NSMenuItem(title: "停止当前任务", action: #selector(stop(_:)), keyEquivalent: ".")
         stopMenuItem.target = self
         actionMenu.addItem(stopMenuItem)
@@ -2803,12 +2812,16 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         trayHeroItem.isEnabled = false
         trayHeroItem.isHidden = true
         trayDetailItem.isEnabled = false
-        for item in [trayToggleWindowItem, trayMinimizeItem, trayStopRunItem, trayStopScheduleItem, trayStopPatrolItem, trayQuitItem] {
+        for item in [trayToggleWindowItem, trayMinimizeItem, trayProbeItem, trayStopRunItem, trayStopScheduleItem, trayStopPatrolItem, trayQuitItem] {
             item.target = self
         }
+        trayQuickSwitchMenuItem.submenu = trayQuickSwitchSubmenu
         trayMenu.addItem(trayStatusItem)
         trayMenu.addItem(trayHeroItem)
         trayMenu.addItem(trayDetailItem)
+        trayMenu.addItem(NSMenuItem.separator())
+        trayMenu.addItem(trayQuickSwitchMenuItem)
+        trayMenu.addItem(trayProbeItem)
         trayMenu.addItem(NSMenuItem.separator())
         trayMenu.addItem(trayToggleWindowItem)
         trayMenu.addItem(trayMinimizeItem)
@@ -2903,6 +2916,20 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             updateControls()
         }
     }
+    @objc private func probeFromTray(_ sender: Any?) {
+        guard !busy, !groupRefreshInFlight, !closed, selectionPreview != nil else { return }
+        startInstantProbe(sender)
+    }
+    @objc private func quickSwitchFromTray(_ sender: NSMenuItem) {
+        guard !busy, !groupRefreshInFlight, !closed, !switchOutcomeUnknown,
+              let targetID = sender.representedObject as? MultiIdentity,
+              let batch = selectionPreview,
+              let row = rows.first(where: { $0.identity == targetID }),
+              let profile = batch.profiles.first(where: { $0.option.id == row.identity.profile }),
+              profile.names.contains(where: { multiBytesEqual($0, row.nodeName) }) else { return }
+        manualSwitchDisarmedSchedule = false
+        beginManualSwitch(MultiPickerChoice(profile: profile, node: row.nodeName))
+    }
     @objc private func quitAppFromTray(_ sender: Any?) {
         if busy {
             showMainWindow()
@@ -2946,6 +2973,39 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         trayToggleWindowItem.title = isMainWindowVisible ? "隐藏到托盘" : "显示主窗口"
         trayMinimizeItem.state = minimizeToTrayOnClose ? .on : .off
         trayMinimizeButton.state = minimizeToTrayOnClose ? .on : .off
+        trayProbeItem.isEnabled = !busy && !groupRefreshInFlight && selectionPreview != nil && !rows.isEmpty
+        trayQuickSwitchSubmenu.removeAllItems()
+        let activeID = activeClashNodeIdentity()
+        let topCandidates = multiRank(rows).filter {
+            multiAutomaticNodeIsCandidate($0.nodeName) && ($0.eligibleScore != nil || ($0.probeAlive == true && $0.probeLatencyMs != nil))
+        }.prefix(3)
+        let canSwitchFromTray = !busy && !groupRefreshInFlight && !switchOutcomeUnknown && selectionPreview != nil
+        if topCandidates.isEmpty {
+            let emptyItem = NSMenuItem(title: "暂无测速/秒扫候选", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            trayQuickSwitchSubmenu.addItem(emptyItem)
+            trayQuickSwitchMenuItem.isEnabled = false
+        } else {
+            for candidate in topCandidates {
+                let shortName = candidate.nodeName.count > 22 ? String(candidate.nodeName.prefix(22)) + "…" : candidate.nodeName
+                let metric: String
+                if let m = candidate.measurement, let score = candidate.eligibleScore {
+                    metric = String(format: "%.1f MiB/s (%.0f分)", m.downloadBytesPerSecond / 1_048_576, score)
+                } else if let lat = candidate.probeLatencyMs {
+                    metric = String(format: "%.0f ms", lat)
+                } else {
+                    metric = ""
+                }
+                let item = NSMenuItem(title: "\(shortName)  ·  \(metric)", action: #selector(quickSwitchFromTray(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = candidate.identity
+                let isActive = (activeID == candidate.identity)
+                item.state = isActive ? .on : .off
+                item.isEnabled = canSwitchFromTray && !isActive
+                trayQuickSwitchSubmenu.addItem(item)
+            }
+            trayQuickSwitchMenuItem.isEnabled = true
+        }
         trayStopRunItem.isEnabled = busy && !cancelled
         trayStopScheduleItem.isEnabled = schedule.isArmed
         trayStopPatrolItem.isEnabled = patrolSchedule.isArmed
@@ -2965,7 +3025,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             switchingProfile = false
             busy = false
         }
-        disarm(); disarmPatrol(); cancelLaunchChecks(); runner?.cancel(); stopButton.isEnabled = false
+        disarm(); disarmPatrol(); cancelLaunchChecks(); runner?.cancel(); probeRunner?.cancel(); stopButton.isEnabled = false
         // Cancelling a scheduled batch can synchronously invoke finished/abort.
         // In that case the window stays open but is already ready to close.
         status.stringValue = !busy ? "本次操作已停止；可再次关闭窗口。" : applying ? "正在撤销切换授权；已通过最终检查的请求仍可能发送或已发出，请等待结果后关闭。" : "正在停止操作；请等待结束后关闭窗口。"
