@@ -17,6 +17,41 @@ public struct VerifiedMeasurement: Sendable {
     public let receivedBytes: Int
     public let downloadComplete: Bool
     public let downloadBytesPerSecond: Double
+    public let timeCapped: Bool
+    public let failReason: String?
+
+    public init(nodeName: String, nodeType: String, headAttempts: Int, headSuccesses: Int,
+                latencyMilliseconds: Double, jitterMilliseconds: Double, expectedBytes: Int,
+                receivedBytes: Int, downloadComplete: Bool, downloadBytesPerSecond: Double,
+                timeCapped: Bool = false, failReason: String? = nil) {
+        self.nodeName = nodeName
+        self.nodeType = nodeType
+        self.headAttempts = headAttempts
+        self.headSuccesses = headSuccesses
+        self.latencyMilliseconds = latencyMilliseconds
+        self.jitterMilliseconds = jitterMilliseconds
+        self.expectedBytes = expectedBytes
+        self.receivedBytes = receivedBytes
+        self.downloadComplete = downloadComplete
+        self.downloadBytesPerSecond = downloadBytesPerSecond
+        self.timeCapped = timeCapped
+        self.failReason = failReason
+    }
+
+    public static func humanFailureLabel(for code: String?, headSuccesses: Int = 0, receivedBytes: Int = 0) -> String {
+        switch code {
+        case "unreachable": return "连不上"
+        case "http_blocked": return "测速站拒绝"
+        case "timeout": return "下载超时"
+        case "truncated": return "连接中断"
+        case "unsupported": return "协议不支持"
+        case "download_error": return "下载失败"
+        default:
+            if headSuccesses == 0 && receivedBytes == 0 { return "连不上" }
+            if receivedBytes > 0 { return "连接中断" }
+            return "不可用"
+        }
+    }
 
     /// Decodes the worker's v1 object, or returns nil for any contract violation.
     ///
@@ -77,7 +112,10 @@ public struct VerifiedMeasurement: Sendable {
     /// with a positive finite rate and at least three successes out of six HEADs.
     /// The scorer may additionally return nil, e.g. for zero HTTP latency.
     public var score: Double? {
-        guard downloadComplete, expectedBytes == receivedBytes,
+        let bytesValid = timeCapped
+            ? (receivedBytes >= 262_144 && receivedBytes <= expectedBytes)
+            : (expectedBytes == receivedBytes)
+        guard downloadComplete, bytesValid,
               downloadBytesPerSecond.isFinite, downloadBytesPerSecond > 0,
               headAttempts == 6, (3...6).contains(headSuccesses) else { return nil }
         return CompositeScore.score(downloadBytesPerSecond: downloadBytesPerSecond,

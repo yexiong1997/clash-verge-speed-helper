@@ -1258,7 +1258,7 @@
 +}
 --- /dev/null
 +++ b/cmd/verified-worker/batch.go
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,485 @@
 +package main
 +
 +import (
@@ -1270,6 +1270,7 @@
 +	"net/url"
 +	"os"
 +	"regexp"
++	"sort"
 +	"strconv"
 +	"strings"
 +	"sync"
@@ -1309,6 +1310,7 @@
 +	DownloadComplete       bool    `json:"download_complete"`
 +	TimeCapped             bool    `json:"time_capped"`
 +	DownloadBytesPerSecond float64 `json:"download_bytes_per_second"`
++	FailReason             string  `json:"fail_reason,omitempty"`
 +}
 +
 +type batchProgressV1 struct {
@@ -1328,17 +1330,26 @@
 +	if len(steady) >= 3 {
 +		steady = steady[1:]
 +	}
++	samples := make([]float64, len(steady))
 +	var sum float64
-+	for _, d := range steady {
-+		sum += float64(d) / float64(time.Millisecond)
++	for i, d := range steady {
++		ms := float64(d) / float64(time.Millisecond)
++		samples[i] = ms
++		sum += ms
 +	}
-+	mean := sum / float64(len(steady))
++	mean := sum / float64(len(samples))
 +	var variance float64
-+	for _, d := range steady {
-+		diff := float64(d)/float64(time.Millisecond) - mean
++	for _, ms := range samples {
++		diff := ms - mean
 +		variance += diff * diff
 +	}
-+	return mean, math.Sqrt(variance / float64(len(steady)))
++	sort.Float64s(samples)
++	mid := len(samples) / 2
++	median := samples[mid]
++	if len(samples)%2 == 0 {
++		median = (samples[mid-1] + samples[mid]) / 2.0
++	}
++	return median, math.Sqrt(variance / float64(len(samples)))
 +}
 +
 +func allowedProxyType(t constant.AdapterType) bool {
@@ -1378,11 +1389,13 @@
 +}
 +
 +type batchDownloadResult struct {
-+	bytes     int64
-+	ok        bool
-+	hardError bool
-+	startOff  time.Duration
-+	endOff    time.Duration
++	bytes        int64
++	ok           bool
++	hardError    bool
++	httpRejected bool
++	timedOut     bool
++	startOff     time.Duration
++	endOff       time.Duration
 +}
 +
 +func downloadWithCancel(parentCtx context.Context, p constant.Proxy, target string, size int64, timeout time.Duration, started time.Time, firstBodyOffsetNs *atomic.Int64, counter *atomic.Int64) batchDownloadResult {
@@ -1398,12 +1411,14 @@
 +	req.Header.Set("Accept-Encoding", "identity")
 +	resp, err := c.Do(req)
 +	if err != nil {
-+		return batchDownloadResult{hardError: parentCtx.Err() == nil}
++		hard := parentCtx.Err() == nil
++		isTO := hard && (os.IsTimeout(err) || reqCtx.Err() == context.DeadlineExceeded)
++		return batchDownloadResult{hardError: hard, timedOut: isTO}
 +	}
 +	defer resp.Body.Close()
 +	if resp.StatusCode < 200 || resp.StatusCode >= 300 ||
 +		(resp.StatusCode == http.StatusPartialContent && !validRange(resp.Header, size)) {
-+		return batchDownloadResult{hardError: true}
++		return batchDownloadResult{hardError: true, httpRejected: true}
 +	}
 +	bodyStart := time.Since(started)
 +	if firstBodyOffsetNs != nil {
@@ -1419,7 +1434,8 @@
 +	}
 +	exactOK := readErr == nil && n == size && r.N > 0
 +	hardErr := !exactOK && (parentCtx.Err() == nil || r.N <= 0)
-+	return batchDownloadResult{bytes: n, ok: exactOK, hardError: hardErr, startOff: bodyStart, endOff: bodyEnd}
++	readTO := hardErr && readErr != nil && (os.IsTimeout(readErr) || reqCtx.Err() == context.DeadlineExceeded)
++	return batchDownloadResult{bytes: n, ok: exactOK, hardError: hardErr, timedOut: readTO, startOff: bodyStart, endOff: bodyEnd}
 +}
 +
 +func runBatch(o options, out io.Writer, progressOut io.Writer) int {
@@ -1520,7 +1536,7 @@
 +						} else {
 +							writeLine(batchSpeedV1{
 +								Version: 1, Mode: "speed", NodeName: item.name, NodeType: "unsupported",
-+								HeadAttempts: 6, ExpectedBytes: chunk * int64(o.streams),
++								HeadAttempts: 6, ExpectedBytes: chunk * int64(o.streams), FailReason: "unsupported",
 +							})
 +						}
 +						return
@@ -1554,12 +1570,16 @@
 +					res.HeadSuccesses = len(heads.latencies)
 +					res.LatencyMS, res.JitterMS = summarizeLatencies(heads.latencies)
 +					if heads.httpResponses == 0 && heads.transportErrors > 0 {
++						res.FailReason = "unreachable"
 +						writeLine(res)
 +						return
 +					}
 +					var progressBytes atomic.Int64
 +					var firstBodyOffsetNs atomic.Int64
 +					firstBodyOffsetNs.Store(-1)
++					var warmupCaptured atomic.Bool
++					var warmupBytes atomic.Int64
++					var warmupSecBits atomic.Uint64
 +					emitBatchProgress(progressOut, &progMu, item.name, "download", 0, res.ExpectedBytes, 0)
 +
 +					dlCtx, dlCancel := context.WithCancel(context.Background())
@@ -1614,6 +1634,11 @@
 +										bodyElapsed := elapsed - float64(off)/float64(time.Second)
 +										if bodyElapsed > 0 {
 +											elapsed = bodyElapsed
++											if o.maxDuration > 0 && bodyElapsed >= 1.0 && !warmupCaptured.Load() {
++												warmupBytes.Store(cur)
++												warmupSecBits.Store(math.Float64bits(bodyElapsed))
++												warmupCaptured.Store(true)
++											}
 +											if o.maxDuration > 0 && bodyElapsed >= o.maxDuration.Seconds() && cur >= minTimeCappedBytes {
 +												capFired.Store(true)
 +												dlCancel()
@@ -1623,7 +1648,14 @@
 +									}
 +									if progressOut != nil {
 +										bps := 0.0
-+										if cur > 0 && elapsed > 0 {
++										if o.maxDuration > 0 && warmupCaptured.Load() {
++											wSec := math.Float64frombits(warmupSecBits.Load())
++											wBytes := warmupBytes.Load()
++											if elapsed-wSec >= 0.4 && cur > wBytes {
++												bps = float64(cur-wBytes) / (elapsed - wSec)
++											}
++										}
++										if bps <= 0 && cur > 0 && elapsed > 0 {
 +											denom := elapsed
 +											if denom < 0.15 {
 +												denom = 0.15
@@ -1647,6 +1679,8 @@
 +
 +					allExact := true
 +					anyHardErr := false
++					anyHTTPRejected := false
++					anyTimedOut := false
 +					spans := make([]transfer, 0, o.streams)
 +					for v := range results {
 +						res.ReceivedBytes += v.bytes
@@ -1656,6 +1690,12 @@
 +						if v.hardError {
 +							anyHardErr = true
 +						}
++						if v.httpRejected {
++							anyHTTPRejected = true
++						}
++						if v.timedOut {
++							anyTimedOut = true
++						}
 +						if v.bytes > 0 && v.endOff > v.startOff {
 +							spans = append(spans, transfer{bytes: v.bytes, ok: true, startOff: v.startOff, endOff: v.endOff})
 +						}
@@ -1664,16 +1704,37 @@
 +					if activeSec <= 0 {
 +						activeSec = elapsed
 +					}
++					computeSteadyBPS := func() float64 {
++						if o.maxDuration > 0 && warmupCaptured.Load() {
++							wSec := math.Float64frombits(warmupSecBits.Load())
++							wBytes := warmupBytes.Load()
++							steadySec := activeSec - wSec
++							steadyBytes := res.ReceivedBytes - wBytes
++							if activeSec >= 1.8 && steadySec >= 0.8 && steadyBytes >= 32*1024 {
++								return float64(steadyBytes) / steadySec
++							}
++						}
++						return float64(res.ReceivedBytes) / activeSec
++					}
 +					if allExact && activeSec > 0 {
 +						res.DownloadComplete = true
-+						res.DownloadBytesPerSecond = float64(res.ReceivedBytes) / activeSec
++						res.DownloadBytesPerSecond = computeSteadyBPS()
 +					} else if capFired.Load() && !anyHardErr && res.ReceivedBytes >= minTimeCappedBytes && activeSec > 0 {
 +						res.DownloadComplete = true
 +						res.TimeCapped = true
-+						res.DownloadBytesPerSecond = float64(res.ReceivedBytes) / activeSec
++						res.DownloadBytesPerSecond = computeSteadyBPS()
 +					} else {
 +						res.DownloadComplete = false
 +						res.DownloadBytesPerSecond = 0
++						if anyHTTPRejected || (heads.httpResponses > 0 && len(heads.latencies) == 0 && res.ReceivedBytes == 0) {
++							res.FailReason = "http_blocked"
++						} else if anyTimedOut {
++							res.FailReason = "timeout"
++						} else if res.ReceivedBytes > 0 {
++							res.FailReason = "truncated"
++						} else {
++							res.FailReason = "download_error"
++						}
 +					}
 +					writeLine(res)
 +				}()

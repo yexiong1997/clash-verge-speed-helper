@@ -44,29 +44,48 @@ extension MultiAppDelegate {
             try bitmap.representation(using: .png, properties: [:])!.write(to: output.appendingPathComponent(name))
         }
         let groups: [[(String, NSView)]] = [
-            [("liveMode", liveModeButton), ("historyMode", historyModeButton), ("export", copyButton), ("funnel", funnelButton), ("load", loadTestButton), ("stop", stopButton), ("start", startButton)],
-            [("parallel", parallelBox), ("size", sizePopup), ("mode", modePopup), ("interval", intervalPopup), ("schedule", scheduleButton)],
-            [("patrolQuota", patrolQuotaPopup), ("patrol", patrolButton), ("patrolInfo", patrolInfoButton), ("trayToggle", trayMinimizeButton), ("health", healthStatusPill)],
+            [("liveMode", liveModeButton), ("historyMode", historyModeButton), ("advanced", advancedToggleButton), ("stop", stopButton), ("funnel", funnelButton)],
+            [("group", groupPopup), ("refreshGroups", refreshGroupsButton), ("autoSwitch", autoSwitch), ("health", healthStatusPill)],
+            [("eco", presetEcoButton), ("balanced", presetBalancedButton), ("accurate", presetAccurateButton), ("dedup", dedupToggleButton)],
+            [("parallel", parallelBox), ("size", sizePopup), ("mode", modePopup), ("interval", intervalPopup), ("schedule", scheduleButton), ("export", copyButton), ("load", loadTestButton), ("start", startButton)],
+            [("patrolQuota", patrolQuotaPopup), ("patrol", patrolButton), ("patrolInfo", patrolInfoButton), ("trayToggle", trayMinimizeButton)],
             [("hideTray", hideToTrayButton), ("switchResult", switchResultButton)],
-            [("all", filterAllButton), ("valid", filterValidButton), ("testing", filterTestingButton), ("failed", filterFailedButton), ("search", nodeSearch), ("topN", topNBox), ("choose", selectTopNButton), ("checkAll", selectShownButton), ("clear", clearShownButton)]
+            [("collapse", collapseTableButton), ("all", filterAllButton), ("valid", filterValidButton), ("testing", filterTestingButton), ("failed", filterFailedButton), ("search", nodeSearch), ("topN", topNBox), ("choose", selectTopNButton), ("checkAll", selectShownButton), ("clear", clearShownButton)]
         ]
         for width in [1240.0, 1080.0] {
             try save("native-dark-\(Int(width)).png", NSSize(width: width, height: width == 1080 ? 700 : 800), .darkAqua)
             check("window honors \(Int(width)) width", abs(rootView.bounds.width - width) < 1, "actual:\(rootView.bounds.size), fitting:\(rootView.fittingSize)")
             var errors: [String] = []
             for group in groups {
-                for (name, view) in group where !view.isHidden {
+                let visible = group.filter { !$0.1.isHidden }
+                for (name, view) in visible {
                     let frame = rect(view)
                     if !NSContainsRect(rootView.bounds, frame) || frame.width < 20 || frame.height < 14 { errors.append("\(name):\(frame)") }
                 }
-                for i in 1..<group.count {
-                    if rect(group[i-1].1).maxX > rect(group[i].1).minX + 1 { errors.append("overlap:\(group[i-1].0)/\(group[i].0)") }
+                for i in 1..<visible.count {
+                    if rect(visible[i-1].1).maxX > rect(visible[i].1).minX + 1 { errors.append("overlap:\(visible[i-1].0)/\(visible[i].0)") }
                 }
             }
             check("controls fit at \(Int(width))", errors.isEmpty, errors.joined(separator: ";"))
             check("ten original columns at \(Int(width))", resultTable.tableColumns.count == 10)
         }
         try save("native-light-1240.png", NSSize(width: 1240, height: 800), .aqua)
+        // Render & verify the Option-2 Calm Home View (Top 5 Recommendation Cards + collapsed advanced drawer)
+        advancedDrawerExpanded = false
+        showFullNodeTable = false
+        updateControls()
+        for width in [1240.0, 1080.0] {
+            try save("native-recommend-dark-\(Int(width)).png", NSSize(width: width, height: width == 1080 ? 700 : 800), .darkAqua)
+            check("recommend home view fits at \(Int(width))",
+                  !recommendDeckSurface.isHidden && (tableCardView?.isHidden == true) &&
+                  advancedDrawerSurface.isHidden && recommendCardsStack.arrangedSubviews.count == 5 &&
+                  abs(rootView.bounds.width - width) < 1,
+                  "cards=\(recommendCardsStack.arrangedSubviews.count) bounds=\(rootView.bounds.size)")
+        }
+        try save("native-recommend-light-1240.png", NSSize(width: 1240, height: 800), .aqua)
+        advancedDrawerExpanded = true
+        showFullNodeTable = true
+        updateControls()
         // Exercise Long-Term Leaderboard view layout & rendering at 1240 and 1080
         let nowSec = Date().timeIntervalSince1970
         for (idx, name) in names.prefix(5).enumerated() {
@@ -577,6 +596,38 @@ extension MultiAppDelegate {
               !trayHeroItem.isHidden && trayHeroItem.title.contains("探活最快") &&
               trayQuickSwitchMenuItem.isEnabled && trayQuickSwitchSubmenu.items.count == 2 &&
               trayQuickSwitchSubmenu.items[0].title.contains("HK-Fast"))
+
+        // Option-2 & Engine truth checks: honest hero on untested rows, endpoint dedup, session cache, failure labels, friendly names
+        let savedRowsTruth = rows; let savedGroupTruth = groupContext
+        groupContext = nil
+        let untestedA = MultiRow(identity: MultiIdentity(profile: dupA.id, node: "Shared-HK"), profileName: "SubA", nodeName: "Shared-HK", index: 0, measurement: nil, state: "待测速", endpointHash: "0123456789abcdef")
+        let untestedB = MultiRow(identity: MultiIdentity(profile: dupB.id, node: "Shared-HK"), profileName: "SubB", nodeName: "Shared-HK", index: 1, measurement: nil, state: "待测速", endpointHash: "0123456789abcdef")
+        let untestedC = MultiRow(identity: MultiIdentity(profile: uniq.id, node: "Unique-JP"), profileName: "SubC", nodeName: "Unique-JP", index: 2, measurement: nil, state: "待测速", endpointHash: "fedcba9876543210")
+        rows = [untestedA, untestedB, untestedC]
+        resultTable.deselectAll(nil)
+        updateChampionCard()
+        check("untested catalogue never promotes arbitrary first row as verified best",
+              heroOrHighlightedRow() == nil && champQuickSwitchButton.isHidden && champNodeLabel.stringValue == "等待测速")
+        let dedupRes = multiComputeEndpointDedup(rows: rows, currentProfileID: dupB.id, activeIdentity: nil)
+        check("multiComputeEndpointDedup collapses duplicate endpoints preferring current profile",
+              dedupRes.hiddenDuplicateCount == 1 && dedupRes.representativeIDs.contains(untestedB.identity) &&
+              dedupRes.hiddenIDs.contains(untestedA.identity) && dedupRes.duplicateCountByID[untestedB.identity] == 2)
+        check("humanFailureLabel classifies worker failure codes clearly",
+              VerifiedMeasurement.humanFailureLabel(for: "http_blocked") == "测速站拒绝" &&
+              VerifiedMeasurement.humanFailureLabel(for: "unreachable") == "连不上" &&
+              VerifiedMeasurement.humanFailureLabel(for: "timeout") == "下载超时" &&
+              VerifiedMeasurement.humanFailureLabel(for: "truncated") == "连接中断" &&
+              VerifiedMeasurement.humanFailureLabel(for: "unsupported") == "协议不支持")
+        check("multiFriendlyProfileName shortens random hash names without altering normal names",
+              multiFriendlyProfileName("kZNhBPYFVJEgMZ_8W7_Naci8gB-Zwxva") == "订阅·kZNh…wxva" &&
+              multiFriendlyProfileName("赔钱机场") == "赔钱机场")
+        let tcMeasure = VerifiedMeasurement(nodeName: "N1", nodeType: "VLESS", headAttempts: 6, headSuccesses: 6,
+                                            latencyMilliseconds: 50, jitterMilliseconds: 3, expectedBytes: 32 * 1_048_576,
+                                            receivedBytes: 8 * 1_048_576, downloadComplete: true,
+                                            downloadBytesPerSecond: 10 * 1_048_576, timeCapped: true)
+        check("timeCapped steady-state VerifiedMeasurement computes valid score cleanly",
+              (tcMeasure.score ?? 0) > 60.0)
+        rows = savedRowsTruth; groupContext = savedGroupTruth
 
         let termWhileIdle = applicationShouldTerminate(NSApp)
         check("applicationShouldTerminate exits cleanly when idle", termWhileIdle == .terminateNow && closed)

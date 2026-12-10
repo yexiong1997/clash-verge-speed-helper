@@ -90,7 +90,10 @@ class Target(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
         else:
             self.send_response(200)
-        length = SIZE + 1 if self.path == "/oversized" else SIZE
+        if self.path == "/steady-ramp":
+            length = 32760 + 32 * 65536
+        else:
+            length = SIZE + 1 if self.path == "/oversized" else SIZE
         if self.path != "/no-eof":
             self.send_header("Content-Length", str(length))
         self.end_headers()
@@ -100,6 +103,18 @@ class Target(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 time.sleep(1)
                 self.close_connection = True
+            elif self.path == "/steady-ramp":
+                # Simulate TCP slow-start (~32 KiB/s during first 1.0s) followed by
+                # steady ~1 MiB/s throughput so -max-duration steady-window discard is verified.
+                for _ in range(10):
+                    self.wfile.write(b"x" * 3276)
+                    self.wfile.flush()
+                    time.sleep(0.10)
+                chunk = b"y" * 65536
+                for _ in range(32):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    time.sleep(0.06)
             else:
                 mixed_short = False
                 if self.path == "/mixed":
@@ -347,7 +362,35 @@ def main():
                 speed_rows = {json.loads(ln)["node_name"]: json.loads(ln) for ln in sb.stdout.decode().splitlines() if ln.strip()}
                 assert speed_rows["batch-good-1"]["download_complete"] is True and speed_rows["batch-good-1"]["download_bytes_per_second"] > 0
                 assert speed_rows["batch-unsafe-ssh"]["download_complete"] is False and speed_rows["batch-unsafe-ssh"]["node_type"] == "unsupported"
-                print("PASS -batch-v1 probe, speed, and unsafe-node isolation")
+                assert speed_rows["batch-unsafe-ssh"].get("fail_reason") == "unsupported"
+                # Steady-state time-boxed speed (-max-duration) discards 1.0s slow-start ramp & classifies http_blocked
+                ramp_cfg = (
+                    "proxies:\n"
+                    f"  - name: ramp-node\n    type: http\n    server: 127.0.0.1\n    port: {port}\n    username: u\n    password: {SECRET}\n"
+                )
+                ramp_args = command + [
+                    "-c", "-", "-batch-v1", "-batch-mode", "speed", "-batch-parallel", "1",
+                    "-server-url", f"http://127.0.0.1:{target_port}/steady-ramp",
+                    "-download-size", str(16 * 1024 * 1024), "-concurrent", "1",
+                    "-timeout", "2s", "-max-latency", "500ms", "-max-duration", "2400ms", "-rename=false",
+                ]
+                rb = subprocess.run(ramp_args, input=ramp_cfg.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_b, timeout=15)
+                assert rb.returncode == 0 and rb.stderr == b"", f"batch steady-ramp failed: {rb.returncode}"
+                ramp_obj = json.loads(rb.stdout.decode().strip())
+                assert ramp_obj["download_complete"] is True and ramp_obj["time_capped"] is True, ramp_obj
+                # Average including 1s slow-start would be ~550 KiB/s; steady-state after 1s discard must exceed 800 KiB/s.
+                assert ramp_obj["download_bytes_per_second"] > 800_000, f"steady warmup not discarded: {ramp_obj}"
+                blocked_args = command + [
+                    "-c", "-", "-batch-v1", "-batch-mode", "speed", "-batch-parallel", "1",
+                    "-server-url", f"http://127.0.0.1:{target_port}/bad-status",
+                    "-download-size", str(SIZE * 2), "-concurrent", "1",
+                    "-timeout", "500ms", "-max-latency", "500ms", "-rename=false",
+                ]
+                bb = subprocess.run(blocked_args, input=ramp_cfg.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_b, timeout=10)
+                assert bb.returncode == 0
+                blocked_obj = json.loads(bb.stdout.decode().strip())
+                assert blocked_obj["download_complete"] is False and blocked_obj.get("fail_reason") == "http_blocked", blocked_obj
+                print("PASS -batch-v1 probe, speed, steady-window, fail_reason, and unsafe-node isolation")
                 assert Target.redirected == 0, "a redirect was followed"
                 for regex, config in ((r"\Amissing\z", None), ("[", None),
                                       (r"\Asynthetic-node\z", "not: [valid\n" + SECRET)):

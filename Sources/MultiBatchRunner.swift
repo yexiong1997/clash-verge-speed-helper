@@ -15,14 +15,16 @@ public struct MultiBatchOptions: Sendable {
     public let latencyTimeout: String
     public let downloadTimeout: String
     public let serverURL: String?
+    public let maxDurationSeconds: Int
 
     public init(downloadBytes: Int, streams: Int, latencyTimeout: String,
-                downloadTimeout: String, serverURL: String? = nil) {
+                downloadTimeout: String, serverURL: String? = nil, maxDurationSeconds: Int = 0) {
         self.downloadBytes = downloadBytes
         self.streams = streams
         self.latencyTimeout = latencyTimeout
         self.downloadTimeout = downloadTimeout
         self.serverURL = serverURL
+        self.maxDurationSeconds = max(0, min(120, maxDurationSeconds))
     }
 }
 
@@ -1167,6 +1169,361 @@ public final class MultiBatchProbeRunner: @unchecked Sendable {
             }
         }
         try? outFH.close()
+        process.waitUntilExit()
+        watchdogWork.cancel()
+        lock.lock()
+        if activeProcess === process { activeProcess = nil }
+        lock.unlock()
+        return process.terminationStatus == 0
+    }
+}
+
+public struct BatchSpeedProfileJob: Sendable {
+    public let profileIdentity: Data
+    public let yamlSnapshot: Data
+    public let allowedNodeNames: Set<String>
+    public let options: MultiBatchOptions
+
+    public init(
+        profileIdentity: Data,
+        yamlSnapshot: Data,
+        allowedNodeNames: Set<String>,
+        options: MultiBatchOptions
+    ) {
+        self.profileIdentity = profileIdentity.withUnsafeBytes { Data($0) }
+        self.yamlSnapshot = yamlSnapshot.withUnsafeBytes { Data($0) }
+        self.allowedNodeNames = allowedNodeNames
+        self.options = options
+    }
+}
+
+/// Runs single-process NDJSON `-batch-v1 -batch-mode speed` per profile with
+/// optional `-max-duration` steady-state time-boxed measurement and live
+/// per-node progress streaming over stderr (`CLASH_VERIFIED_PROGRESS=1`).
+public final class MultiBatchSpeedRunner: @unchecked Sendable {
+    public typealias ProgressCallback = (Data, String, MultiBatchProgress) -> Void
+    public typealias NodeCallback = (Data, VerifiedMeasurement) -> Void
+    public typealias FinishCallback = (Bool, Bool) -> Void // (cancelled, hadFailure)
+
+    private struct RawSpeedLine: Decodable {
+        let version: Int
+        let mode: String
+        let node_name: String
+        let node_type: String
+        let head_attempts: Int
+        let head_successes: Int
+        let latency_ms: Double
+        let jitter_ms: Double
+        let expected_bytes: Int
+        let received_bytes: Int
+        let download_complete: Bool
+        let time_capped: Bool?
+        let download_bytes_per_second: Double
+        let fail_reason: String?
+    }
+
+    private struct RawProgressLine: Decodable {
+        let progress: Int
+        let node_name: String
+        let phase: String
+        let received_bytes: Int64
+        let expected_bytes: Int64
+        let bps: Double
+    }
+
+    private static let allowedFailReasons: Set<String> = [
+        "unreachable", "http_blocked", "timeout", "truncated", "unsupported", "download_error"
+    ]
+
+    private let executable: URL
+    private let jobs: [BatchSpeedProfileJob]
+    private let parallel: Int
+    private let onProgress: ProgressCallback?
+    private let onNode: NodeCallback
+    private let onFinish: FinishCallback
+
+    private let lock = NSLock()
+    private var cancelled = false
+    private var activeProcess: Process?
+    private var keepAlive: MultiBatchSpeedRunner?
+
+    public init(
+        executable: URL,
+        jobs: [BatchSpeedProfileJob],
+        parallel: Int = 4,
+        onProgress: ProgressCallback? = nil,
+        onNode: @escaping NodeCallback,
+        onFinish: @escaping FinishCallback
+    ) {
+        self.executable = executable
+        self.jobs = jobs
+        self.parallel = max(1, min(10, parallel))
+        self.onProgress = onProgress
+        self.onNode = onNode
+        self.onFinish = onFinish
+    }
+
+    public func start() {
+        lock.lock()
+        guard keepAlive == nil else { lock.unlock(); return }
+        keepAlive = self
+        lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.runAll()
+        }
+    }
+
+    public func cancel() {
+        lock.lock()
+        cancelled = true
+        let proc = activeProcess
+        lock.unlock()
+        if let proc, proc.isRunning {
+            proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                self.lock.lock()
+                let stillActive = (self.activeProcess === proc && proc.isRunning)
+                let pid = stillActive ? proc.processIdentifier : 0
+                self.lock.unlock()
+                if stillActive && pid > 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+
+    private var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    private static func buildNodeFilterRegex(_ names: Set<String>) -> String {
+        let escaped = names.sorted().map { NSRegularExpression.escapedPattern(for: $0) }
+        return "\\A(?:" + escaped.joined(separator: "|") + ")\\z"
+    }
+
+    private static func parseSpeedLine(_ data: Data, options: MultiBatchOptions) -> VerifiedMeasurement? {
+        guard !data.isEmpty, data.count <= 8192,
+              data.first == 0x7b, data.last == 0x7d,
+              let decoded = try? JSONDecoder().decode(RawSpeedLine.self, from: data),
+              decoded.version == 1, decoded.mode == "speed",
+              !decoded.node_name.isEmpty, !decoded.node_type.isEmpty,
+              decoded.head_attempts == 6,
+              (0...6).contains(decoded.head_successes),
+              decoded.latency_ms.isFinite, decoded.latency_ms >= 0,
+              decoded.jitter_ms.isFinite, decoded.jitter_ms >= 0,
+              decoded.expected_bytes > 0,
+              decoded.received_bytes >= 0,
+              decoded.download_bytes_per_second.isFinite, decoded.download_bytes_per_second >= 0 else { return nil }
+        let perStream = options.downloadBytes / max(1, options.streams)
+        let expected = perStream * max(1, options.streams)
+        guard decoded.expected_bytes == expected,
+              decoded.received_bytes <= expected + max(1, options.streams) else { return nil }
+        let capped = decoded.time_capped ?? false
+        if decoded.download_complete {
+            let validBytes = capped
+                ? (decoded.received_bytes >= 262_144 && decoded.received_bytes <= expected)
+                : (decoded.received_bytes == expected)
+            guard validBytes, decoded.download_bytes_per_second > 0 else { return nil }
+        } else {
+            guard decoded.download_bytes_per_second == 0 else { return nil }
+        }
+        let reason: String?
+        if let raw = decoded.fail_reason, allowedFailReasons.contains(raw) {
+            reason = raw
+        } else {
+            reason = nil
+        }
+        return VerifiedMeasurement(
+            nodeName: decoded.node_name,
+            nodeType: decoded.node_type,
+            headAttempts: decoded.head_attempts,
+            headSuccesses: decoded.head_successes,
+            latencyMilliseconds: decoded.latency_ms,
+            jitterMilliseconds: decoded.jitter_ms,
+            expectedBytes: decoded.expected_bytes,
+            receivedBytes: decoded.received_bytes,
+            downloadComplete: decoded.download_complete,
+            downloadBytesPerSecond: decoded.download_bytes_per_second,
+            timeCapped: capped,
+            failReason: reason
+        )
+    }
+
+    private static func parseProgressLine(_ data: Data) -> (String, MultiBatchProgress)? {
+        guard !data.isEmpty, data.count <= 2048,
+              data.first == 0x7b, data.last == 0x7d,
+              let decoded = try? JSONDecoder().decode(RawProgressLine.self, from: data),
+              decoded.progress == 1, !decoded.node_name.isEmpty,
+              let phase = MultiBatchProgress.Phase(rawValue: decoded.phase),
+              decoded.received_bytes >= 0, decoded.expected_bytes >= 0,
+              decoded.bps.isFinite, decoded.bps >= 0 else { return nil }
+        return (decoded.node_name, MultiBatchProgress(
+            phase: phase,
+            receivedBytes: decoded.received_bytes,
+            expectedBytes: decoded.expected_bytes,
+            bytesPerSecond: decoded.bps
+        ))
+    }
+
+    private func runAll() {
+        var hadFailure = false
+        for job in jobs {
+            if isCancelled { break }
+            if !runOneProfile(job) {
+                hadFailure = true
+            }
+        }
+        let wasCancelled = isCancelled
+        DispatchQueue.main.async {
+            let finish = self.onFinish
+            self.lock.lock()
+            self.activeProcess = nil
+            self.keepAlive = nil
+            self.lock.unlock()
+            finish(wasCancelled, hadFailure)
+        }
+    }
+
+    private func runOneProfile(_ job: BatchSpeedProfileJob) -> Bool {
+        guard executable.isFileURL, !job.yamlSnapshot.isEmpty, !job.allowedNodeNames.isEmpty else { return false }
+        let opts = job.options
+        let target = opts.serverURL ?? "https://speed.cloudflare.com"
+        var args = [
+            "-c", "-",
+            "-batch-v1",
+            "-batch-mode", "speed",
+            "-batch-parallel", String(parallel),
+            "-f", Self.buildNodeFilterRegex(job.allowedNodeNames),
+            "-server-url", target,
+            "-download-size", String(opts.downloadBytes),
+            "-concurrent", String(opts.streams),
+            "-timeout", opts.downloadTimeout,
+            "-max-latency", opts.latencyTimeout,
+            "-rename=false",
+        ]
+        if opts.maxDurationSeconds > 0 {
+            args.append(contentsOf: ["-max-duration", "\(opts.maxDurationSeconds)s"])
+        }
+        let process = Process()
+        process.executableURL = executable
+        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        process.environment = onProgress != nil ? ["CLASH_VERIFIED_PROGRESS": "1"] : [:]
+        process.arguments = args
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardInput = inPipe
+        process.standardOutput = outPipe
+        process.standardError = onProgress != nil ? errPipe : FileHandle.nullDevice
+
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return false
+        }
+        activeProcess = process
+        lock.unlock()
+
+        do {
+            try process.run()
+        } catch {
+            lock.lock(); activeProcess = nil; lock.unlock()
+            return false
+        }
+
+        let perNodeEst = max(8.0, Double(opts.maxDurationSeconds > 0 ? opts.maxDurationSeconds + 10 : 24))
+        let rounds = ceil(Double(job.allowedNodeNames.count) / Double(max(1, parallel)))
+        let watchdogSec = min(600.0, max(45.0, rounds * perNodeEst + 20.0))
+        let watchdogWork = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let timedOut = (self.activeProcess === process && process.isRunning)
+            self.lock.unlock()
+            if timedOut {
+                process.terminate()
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + watchdogSec, execute: watchdogWork)
+
+        let yaml = job.yamlSnapshot
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fh = inPipe.fileHandleForWriting
+            _ = fcntl(fh.fileDescriptor, F_SETNOSIGPIPE, 1)
+            do { try fh.write(contentsOf: yaml) } catch {}
+            try? fh.close()
+        }
+
+        let errGroup = DispatchGroup()
+        if let progressCB = onProgress {
+            errGroup.enter()
+            let errFH = errPipe.fileHandleForReading
+            let pid = job.profileIdentity
+            let allowed = job.allowedNodeNames
+            DispatchQueue.global(qos: .utility).async {
+                defer {
+                    try? errFH.close()
+                    errGroup.leave()
+                }
+                var buf = Data()
+                var drop = false
+                while true {
+                    let chunk = errFH.availableData
+                    if chunk.isEmpty { break }
+                    for byte in chunk {
+                        if byte == 0x0a {
+                            if !drop {
+                                if buf.last == 0x0d { buf.removeLast() }
+                                if let (name, prog) = Self.parseProgressLine(buf),
+                                   allowed.contains(name), !self.isCancelled {
+                                    DispatchQueue.main.async {
+                                        if !self.isCancelled { progressCB(pid, name, prog) }
+                                    }
+                                }
+                            }
+                            buf.removeAll(keepingCapacity: true)
+                            drop = false
+                        } else if !drop {
+                            if buf.count < 2048 { buf.append(byte) }
+                            else { buf.removeAll(keepingCapacity: true); drop = true }
+                        }
+                    }
+                }
+            }
+        }
+
+        let outFH = outPipe.fileHandleForReading
+        var lineBuf = Data()
+        var dropLongLine = false
+        while true {
+            let chunk = outFH.availableData
+            if chunk.isEmpty { break }
+            for byte in chunk {
+                if byte == 0x0a {
+                    if !dropLongLine {
+                        if lineBuf.last == 0x0d { lineBuf.removeLast() }
+                        if let measurement = Self.parseSpeedLine(lineBuf, options: opts),
+                           job.allowedNodeNames.contains(measurement.nodeName),
+                           !isCancelled {
+                            let pid = job.profileIdentity
+                            DispatchQueue.main.async {
+                                if !self.isCancelled {
+                                    self.onNode(pid, measurement)
+                                }
+                            }
+                        }
+                    }
+                    lineBuf.removeAll(keepingCapacity: true)
+                    dropLongLine = false
+                } else if !dropLongLine {
+                    if lineBuf.count < 8192 { lineBuf.append(byte) }
+                    else { lineBuf.removeAll(keepingCapacity: true); dropLongLine = true }
+                }
+            }
+        }
+        try? outFH.close()
+        errGroup.wait()
         process.waitUntilExit()
         watchdogWork.cancel()
         lock.lock()
