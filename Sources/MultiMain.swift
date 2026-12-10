@@ -6,8 +6,58 @@ import Darwin
 // an explicitly requested cross-profile change goes through the runtime
 // injector, while controller selection remains opt-in and guarded.
 
+enum MultiProfileRejectReason: String, Equatable {
+    case proxyProviders = "proxy_providers"
+    case noProxies = "no_proxies"
+    case tooManyNodes = "too_many_nodes"
+    case duplicateNode = "duplicate_node"
+    case invalidNodeName = "invalid_node_name"
+    case yamlAlias = "yaml_alias"
+    case yamlTag = "yaml_tag"
+    case duplicateKey = "duplicate_key"
+    case nonStringKey = "non_string_key"
+    case multiDocument = "multi_document"
+    case yamlSyntax = "yaml_syntax"
+    case invalidRoot = "invalid_root"
+
+    var userDescription: String {
+        switch self {
+        case .proxyProviders: return "包含不支持的 proxy-providers（仅支持直接内联 proxies 列表）"
+        case .noProxies: return "缺少有效的内联 proxies 节点列表"
+        case .tooManyNodes: return "单订阅节点数超过安全上限（2000 个）"
+        case .duplicateNode: return "订阅内存在重名节点"
+        case .invalidNodeName: return "存在空节点名、超长节点名或非法控制字符"
+        case .yamlAlias: return "包含不支持的 YAML 锚点或别名（& / *）"
+        case .yamlTag: return "包含不支持的 YAML 显式标签（!!）"
+        case .duplicateKey: return "YAML 存在重复键名"
+        case .nonStringKey: return "YAML 存在非字符串键名"
+        case .multiDocument: return "包含多个 YAML 文档（---）"
+        case .yamlSyntax: return "YAML 语法或 UTF-8 编码异常"
+        case .invalidRoot: return "配置根节点不是标准 YAML 映射"
+        }
+    }
+}
+
 enum MultiUIError: Error {
     case invalidProfile, staleProfile, budget, unavailable
+    case invalidProfileReason(MultiProfileRejectReason)
+    case profileRejected(profileName: String, reason: MultiProfileRejectReason)
+
+    var previewFailureMessage: String {
+        switch self {
+        case let .profileRejected(profileName, reason):
+            let clean = profileName.isEmpty ? "所选订阅" : "「\(profileName)」"
+            return "\(clean)\(reason.userDescription)；可取消勾选该订阅或刷新重试"
+        case let .invalidProfileReason(reason):
+            return "\(reason.userDescription)；可取消勾选异常订阅或刷新重试"
+        case .budget:
+            return "所选订阅文件体积或总节点数超出安全上限（单文件 ≤ 1 MiB / 总节点 ≤ 2000）；请减少勾选订阅"
+        case .staleProfile:
+            return "本地订阅文件刚发生变化或快照已过期；请点击「刷新订阅列表」后重试"
+        case .invalidProfile, .unavailable:
+            return "当前已选订阅格式不兼容或无有效节点；可取消勾选异常订阅或刷新重试"
+        }
+    }
 }
 
 private let multiMaxProfileBytes = 1 * 1024 * 1024
@@ -213,14 +263,17 @@ func multiProfileSnapshotMatches(root: URL, profile: MultiProfileSnapshot) -> Bo
 }
 
 // Constant code is the only Ruby argv data. Config bytes are stdin only;
-// stderr is discarded and stdout contains only validated node names. Aliases,
-// duplicate mapping keys and providers are rejected rather than expanded.
+// stderr is discarded and stdout contains only validated node names (or a fixed
+// ASCII reject code on exit 2). Aliases, duplicate mapping keys and
+// proxy-providers are rejected rather than expanded; rule-providers is allowed
+// because the verified worker only reads inline proxies and never fetches rules.
 private let multiProfileInspector = #"""
 require 'yaml'
 require 'json'
+class Reject < StandardError; end
 begin
   text = STDIN.read.force_encoding(Encoding::UTF_8)
-  raise unless text.valid_encoding? && !text.empty?
+  raise Reject, 'yaml_syntax' unless text.valid_encoding? && !text.empty?
   begin
     stream = Psych.parse_stream(text)
   rescue Psych::SyntaxError
@@ -231,54 +284,57 @@ begin
     normalized = text.gsub(/(?<=:\s)([^\s,{}\[\]"'#&*!]+:[^\s,{}\[\]"'#&*!]+)(?=\s*[,}])/) do |m|
       '"' + m.gsub('\\', '\\\\').gsub('"', '\\"') + '"'
     end
-    raise if normalized == text
+    raise Reject, 'yaml_syntax' if normalized == text
     text = normalized
     stream = Psych.parse_stream(text)
   end
-  raise unless stream.children.length == 1
+  raise Reject, 'yaml_syntax' if !stream || stream.children.empty?
+  raise Reject, 'multi_document' if stream.children.length > 1
   stack = [stream]
   until stack.empty?
     node = stack.pop
-    raise if node.is_a?(Psych::Nodes::Alias)
+    raise Reject, 'yaml_alias' if node.is_a?(Psych::Nodes::Alias)
     # Explicit tags could turn distinct source spellings into an identical key
     # after loading (for example, binary-encoded strings). Fail closed.
-    raise if node.respond_to?(:tag) && node.tag
+    raise Reject, 'yaml_tag' if node.respond_to?(:tag) && node.tag
     if node.is_a?(Psych::Nodes::Mapping)
       seen = {}
       node.children.each_slice(2) do |key, value|
-        raise unless value && key.is_a?(Psych::Nodes::Scalar)
+        raise Reject, 'non_string_key' unless value && key.is_a?(Psych::Nodes::Scalar)
         raw = key.value.b
-        raise if seen.key?(raw)
+        raise Reject, 'duplicate_key' if seen.key?(raw)
         seen[raw] = true
       end
     end
     stack.concat(node.children) if node.respond_to?(:children) && node.children
   end
   data = YAML.safe_load(text, [], [], false)
-  raise unless data.is_a?(Hash)
+  raise Reject, 'invalid_root' unless data.is_a?(Hash)
   # Implicit non-string keys can also collapse on load (e.g. 1 and 01).
   # Profile mappings are required to use unambiguous string keys throughout.
   stack = [data]
   until stack.empty?
     value = stack.pop
     if value.is_a?(Hash)
-      raise unless value.keys.all? { |key| key.is_a?(String) }
+      raise Reject, 'non_string_key' unless value.keys.all? { |key| key.is_a?(String) }
       stack.concat(value.values)
     elsif value.is_a?(Array)
       stack.concat(value)
     end
   end
-  raise if data.key?('proxy-providers') || data.key?('rule-providers')
+  raise Reject, 'proxy_providers' if data.key?('proxy-providers')
   proxies = data['proxies']
-  raise unless proxies.is_a?(Array) && proxies.length.between?(1, 2000)
+  raise Reject, 'no_proxies' unless proxies.is_a?(Array) && !proxies.empty?
+  raise Reject, 'too_many_nodes' unless proxies.length <= 2000
   seen = {}
   names = []
   types = []
   proxies.each do |proxy|
-    raise unless proxy.is_a?(Hash) && proxy['name'].is_a?(String)
+    raise Reject, 'invalid_node_name' unless proxy.is_a?(Hash) && proxy['name'].is_a?(String)
     name = proxy['name']
-    raise unless name.valid_encoding? && name.bytesize.between?(1, 1024)
-    raise if name.match?(/[[:cntrl:]]/) || seen.key?(name.b)
+    raise Reject, 'invalid_node_name' unless name.valid_encoding? && name.bytesize.between?(1, 1024)
+    raise Reject, 'invalid_node_name' if name.match?(/[[:cntrl:]]/)
+    raise Reject, 'duplicate_node' if seen.key?(name.b)
     seen[name.b] = true
     names << name
     raw_type = proxy['type']
@@ -286,6 +342,12 @@ begin
     types << clean_type
   end
   STDOUT.write(JSON.generate({'names' => names, 'types' => types}))
+rescue Reject => e
+  STDOUT.write(JSON.generate({'error' => e.message}))
+  exit 2
+rescue Psych::SyntaxError
+  STDOUT.write(JSON.generate({'error' => 'yaml_syntax'}))
+  exit 2
 rescue Exception
   exit 1
 end
@@ -294,6 +356,10 @@ end
 private struct MultiNodeList: Decodable {
     let names: [String]
     let types: [String]?
+}
+
+private struct MultiNodeErrorPayload: Decodable {
+    let error: String
 }
 
 func multiInspectNodesAndTypes(_ data: Data) throws -> ([String], [String: String]) {
@@ -320,7 +386,13 @@ func multiInspectNodesAndTypes(_ data: Data) throws -> ([String], [String: Strin
     } catch { outputOK = false }
     try? output.fileHandleForReading.close()
     process.waitUntilExit(); watchdog.cancel()
-    guard inputOK, outputOK, process.terminationReason == .exit, process.terminationStatus == 0,
+    guard inputOK, outputOK, process.terminationReason == .exit else { throw MultiUIError.invalidProfile }
+    if process.terminationStatus == 2,
+       let payload = try? JSONDecoder().decode(MultiNodeErrorPayload.self, from: collected),
+       let reason = MultiProfileRejectReason(rawValue: payload.error) {
+        throw MultiUIError.invalidProfileReason(reason)
+    }
+    guard process.terminationStatus == 0,
           let parsed = try? JSONDecoder().decode(MultiNodeList.self, from: collected),
           !parsed.names.isEmpty, parsed.names.count <= multiMaxNodes else { throw MultiUIError.invalidProfile }
     var seen = Set<Data>()
@@ -361,7 +433,13 @@ func multiPrepare(root: URL, registry: [ProfileOption], selected: Set<Data>,
         let (data, version) = try multiReadSnapshot(root: root, option: option)
         uniqueBytes += data.count
         guard uniqueBytes <= multiMaxSnapshotBytes else { throw MultiUIError.budget }
-        let (allNames, allTypes) = try multiInspectNodesAndTypes(data)
+        let allNames: [String]
+        let allTypes: [String: String]
+        do {
+            (allNames, allTypes) = try multiInspectNodesAndTypes(data)
+        } catch let MultiUIError.invalidProfileReason(reason) {
+            throw MultiUIError.profileRejected(profileName: option.name, reason: reason)
+        }
         totalNodes += allNames.count
         guard totalNodes <= multiMaxNodes else { throw MultiUIError.budget }
         let names = allNames.filter { name in
@@ -2652,6 +2730,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var nodeSelection: Set<MultiIdentity>?
     private var previewGeneration: UInt64 = 0
     private var selectionPreview: MultiPreparedBatch? { didSet { previewGeneration &+= 1 } }
+    private var previewFailureReason: String?
     private var renderedPillKeys: [(id: Data, name: String, isCurrent: Bool)] = []
     private var rows: [MultiRow] = []
     private var visibleRows: [Int] = []
@@ -4555,7 +4634,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         if !preservingPending {
             pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false
         }
-        nodeSelection = nil; selectionPreview = nil
+        nodeSelection = nil; selectionPreview = nil; previewFailureReason = nil
         rows = []; visibleRows = []; resultTable.deselectAll(nil); resultTable.reloadData(); invalidateGroups()
         disarm("订阅已刷新，定时已停止。"); disarmPatrol("订阅已刷新，智能巡检已停止。")
         busy = true; updateControls(); status.stringValue = "正在读取订阅列表…"
@@ -4821,7 +4900,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         case 1:
             guard !busy, let current = registry.first(where: { $0.isCurrent }) else { return }
             selected = [current.id]
-            pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false; nodeSelection = nil; selectionPreview = nil
+            pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false; nodeSelection = nil; selectionPreview = nil; previewFailureReason = nil
             rows = []; visibleRows = []; resultTable.deselectAll(nil); resultTable.reloadData(); invalidateGroups()
             disarm("订阅选择已变化，定时已停止。"); disarmPatrol("订阅选择已变化，智能巡检已停止。")
             updateControls(); loadNodePreview()
@@ -4854,7 +4933,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let all = Set(registry.map(\.id))
         guard selected != all else { return }
         selected = all
-        pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false; nodeSelection = nil; selectionPreview = nil
+        pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false; nodeSelection = nil; selectionPreview = nil; previewFailureReason = nil
         rows = []; visibleRows = []; resultTable.deselectAll(nil); resultTable.reloadData(); invalidateGroups()
         disarm("订阅选择已变化，定时已停止。"); disarmPatrol("订阅选择已变化，智能巡检已停止。")
         updateControls(); if !selected.isEmpty { loadNodePreview() }
@@ -4862,7 +4941,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     @objc private func clearAllProfiles(_ sender: Any?) {
         guard !busy, !selected.isEmpty else { return }
         selected.removeAll()
-        pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false; nodeSelection = nil; selectionPreview = nil
+        pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false; nodeSelection = nil; selectionPreview = nil; previewFailureReason = nil
         rows = []; visibleRows = []; resultTable.deselectAll(nil); resultTable.reloadData(); invalidateGroups()
         disarm("订阅选择已变化，定时已停止。"); disarmPatrol("订阅选择已变化，智能巡检已停止。")
         status.stringValue = "已清空订阅选择。"
@@ -4872,14 +4951,14 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         guard !busy, registry.indices.contains(sender.tag) else { return }
         let id = registry[sender.tag].id
         if sender.state == .on { selected.insert(id) } else { selected.remove(id) }
-        pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false; nodeSelection = nil; selectionPreview = nil
+        pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false; nodeSelection = nil; selectionPreview = nil; previewFailureReason = nil
         rows = []; visibleRows = []; resultTable.deselectAll(nil); resultTable.reloadData(); invalidateGroups()
         disarm("订阅选择已变化，定时已停止。"); disarmPatrol("订阅选择已变化，智能巡检已停止。")
         updateControls(); if !selected.isEmpty { loadNodePreview() }
     }
     private func applyProfileSelectionSet(_ newSelected: Set<Data>, statusMessage: String? = nil) {
         selected = newSelected
-        pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false; nodeSelection = nil; selectionPreview = nil
+        pendingWinner = nil; pendingManual = nil; manualSwitchDisarmedSchedule = false; nodeSelection = nil; selectionPreview = nil; previewFailureReason = nil
         rows = []; visibleRows = []; resultTable.deselectAll(nil); resultTable.reloadData(); invalidateGroups()
         disarm("订阅选择已变化，定时已停止。"); disarmPatrol("订阅选择已变化，智能巡检已停止。")
         if let msg = statusMessage { status.stringValue = msg }
@@ -5559,7 +5638,7 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                         emptyStateSecondaryButton.isHidden = true
                     } else if !selected.isEmpty {
                         emptyStateActionMode = 3
-                        emptyStateHintLabel.stringValue = "当前已选订阅格式不兼容或无有效节点；可取消勾选异常订阅或刷新重试"
+                        emptyStateHintLabel.stringValue = previewFailureReason ?? "当前已选订阅格式不兼容或无有效节点；可取消勾选异常订阅或刷新重试"
                         emptyStateHintLabel.isHidden = false
                         emptyStatePrimaryButton.title = "刷新订阅列表"
                         emptyStatePrimaryButton.isHidden = false
@@ -5721,20 +5800,40 @@ final class MultiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
     private func loadNodePreview() {
         guard !busy, !closed, !selected.isEmpty else { return }
-        cancelled = false; busy = true; updateControls(); status.stringValue = "正在本地读取节点列表，不会测速…"
+        cancelled = false; previewFailureReason = nil; busy = true; updateControls(); status.stringValue = "正在本地读取节点列表，不会测速…"
         let root = self.root, registry = self.registry, selected = self.selected
         let previewOptions = MultiBatchOptions(downloadBytes: 256 * 1024, streams: 2,
                                                latencyTimeout: "3s", downloadTimeout: "3s")
         DispatchQueue.global(qos: .userInitiated).async {
-            let batch = try? multiPrepare(root: root, registry: registry, selected: selected,
-                                          options: previewOptions, parallel: 1, previewOnly: true)
+            let outcome: Result<MultiPreparedBatch, Error>
+            do {
+                let batch = try multiPrepare(root: root, registry: registry, selected: selected,
+                                             options: previewOptions, parallel: 1, previewOnly: true)
+                outcome = .success(batch)
+            } catch {
+                outcome = .failure(error)
+            }
             DispatchQueue.main.async {
                 guard !self.closed else { return }
                 self.busy = false
-                guard !self.cancelled, self.selected == selected, let batch = batch else {
+                guard !self.cancelled, self.selected == selected else {
                     self.rows = []; self.visibleRows = []; self.nodeSelection = nil; self.selectionPreview = nil
+                    self.previewFailureReason = nil
                     self.resultTable.reloadData(); self.updateControls()
                     self.status.stringValue = "节点列表不可用或操作已停止；未测速。"; return
+                }
+                let batch: MultiPreparedBatch
+                switch outcome {
+                case let .failure(error):
+                    self.rows = []; self.visibleRows = []; self.nodeSelection = nil; self.selectionPreview = nil
+                    let detail = (error as? MultiUIError)?.previewFailureMessage
+                        ?? "当前已选订阅格式不兼容或无有效节点；可取消勾选异常订阅或刷新重试"
+                    self.previewFailureReason = detail
+                    self.resultTable.reloadData(); self.updateControls()
+                    self.status.stringValue = "节点读取失败：\(detail)"; return
+                case let .success(prepared):
+                    self.previewFailureReason = nil
+                    batch = prepared
                 }
                 self.clearSortColumn()
                 if self.patrolSchedule.isArmed { self.disarmPatrol("订阅列表已重新加载，智能巡检已停止。") }

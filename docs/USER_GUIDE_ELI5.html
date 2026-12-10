@@ -357,7 +357,7 @@
         <div class="box">
           <h3>1. 刷新后找不到某个订阅，或整次刷新失败？</h3>
           <p><strong>原因：</strong>为了不触发隐藏联网或读错配置，助手只认老老实实把节点写在 <code>proxies</code> 列表里的配置。</p>
-          <p><strong>怎么办：</strong>如果订阅里用了 <code>proxy-providers</code>、<code>rule-providers</code>、重名节点或特殊别名，请先在订阅侧转成展开的普通 YAML 再刷新。</p>
+          <p><strong>怎么办：</strong>如果订阅里用了 <code>proxy-providers</code>、重名节点或特殊 YAML 别名，请先在订阅侧转成展开的普通 YAML 再刷新（仅含 <code>rule-providers</code> 且带正常 <code>proxies</code> 列表的订阅已可直接支持）。</p>
         </div>
         <div class="box">
           <h3>2. 提示“切换结果未知”且切换按钮全变灰锁死？</h3>

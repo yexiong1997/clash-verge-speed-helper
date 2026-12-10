@@ -287,8 +287,14 @@ private func fixtureRows(_ rows: [MultiRow]) -> [[String: Any]] {
             ]
         case "inspect":
             let data = (input["yaml"] as! String).data(using: .utf8)!
-            if let names = try? multiInspectNodes(data) { out = ["ok": true, "names": names] }
-            else { out = ["ok": false] }
+            do {
+                let names = try multiInspectNodes(data)
+                out = ["ok": true, "names": names]
+            } catch let MultiUIError.invalidProfileReason(reason) {
+                out = ["ok": false, "reason": reason.rawValue, "message": reason.userDescription]
+            } catch {
+                out = ["ok": false]
+            }
         case "prepare":
             let root = URL(fileURLWithPath: input["root"] as! String, isDirectory: true)
             var stage = "registry"
@@ -827,15 +833,42 @@ class MultiAppHeadlessTests(unittest.TestCase):
             "  - {name: v6-node, type: ss, server: 2001:db8::1, port: 443, cipher: aes-128-gcm, password: pwd}\n"
         )
         self.assertEqual(self.run_driver({"action": "inspect", "yaml": ss2022_yaml})["names"], ["ss2022-node", "v6-node"])
-        invalid = ["", "[]", "proxies: []", "proxies: [{name: a}, {name: a}]",
-                   "proxies: [{name: a}]\nproxy-providers: {}", "proxies: [{name: a}]\nrule-providers: {}",
-                   "proxies: [{name: a}, {name: &x b}, {name: *x}]", "proxies: [{name: a, name: b}]",
-                   'proxies: [{name: "a\\nb"}]', "proxies: [{name: a}]\nproxies: [{name: b}]",
-                   "proxies: [{name: a}]\n1: first\n01: second",
-                   "proxies: [{name: a}]\n!!binary cHJveGllcw==: []", "x: " + "a" * (1024*1024)]
-        for yaml in invalid:
+        rule_providers_empty = "proxies: [{name: a}]\nrule-providers: {}\n"
+        self.assertEqual(self.run_driver({"action": "inspect", "yaml": rule_providers_empty})["names"], ["a"])
+        rule_providers_http = (
+            "proxies:\n"
+            "  - {name: hk-01, type: vless, server: 1.1.1.1, port: 443}\n"
+            "rule-providers:\n"
+            "  reject:\n"
+            "    type: http\n"
+            "    behavior: domain\n"
+            "    url: https://example.com/reject.txt\n"
+            "    path: ./ruleset/reject.yaml\n"
+            "    interval: 86400\n"
+            "rules:\n"
+            "  - RULE-SET,reject,REJECT\n"
+        )
+        self.assertEqual(self.run_driver({"action": "inspect", "yaml": rule_providers_http})["names"], ["hk-01"])
+        invalid = [
+            ("", None),
+            ("[]", "invalid_root"),
+            ("proxies: []", "no_proxies"),
+            ("proxies: [{name: a}, {name: a}]", "duplicate_node"),
+            ("proxies: [{name: a}]\nproxy-providers: {}", "proxy_providers"),
+            ("proxies: [{name: a}, {name: &x b}, {name: *x}]", "yaml_alias"),
+            ("proxies: [{name: a, name: b}]", "duplicate_key"),
+            ('proxies: [{name: "a\\nb"}]', "invalid_node_name"),
+            ("proxies: [{name: a}]\nproxies: [{name: b}]", "duplicate_key"),
+            ("proxies: [{name: a}]\n1: first\n01: second", "non_string_key"),
+            ("proxies: [{name: a}]\n!!binary cHJveGllcw==: []", "yaml_tag"),
+            ("x: " + "a" * (1024 * 1024), None),
+        ]
+        for yaml, expected_reason in invalid:
             with self.subTest(case=yaml[:60]):
-                self.assertFalse(self.run_driver({"action": "inspect", "yaml": yaml})["ok"])
+                res = self.run_driver({"action": "inspect", "yaml": yaml})
+                self.assertFalse(res["ok"])
+                if expected_reason is not None:
+                    self.assertEqual(res.get("reason"), expected_reason)
 
     def test_prepare_combines_byte_distinct_profiles_and_detects_staleness(self):
         with tempfile.TemporaryDirectory(dir=self.work) as temp:
